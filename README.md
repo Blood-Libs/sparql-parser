@@ -1,5 +1,9 @@
 # `sparql_parser` — W3C SPARQL 1.1 Query & Update Parser, Algebra & Formatter in Pure Blood
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/sparql-parser@v0.1.0 --name sparql_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 [![CI](https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml/badge.svg)](https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -101,6 +105,27 @@ blood test --engine vm
 - `parser_expr.blood` — Property path and expression precedence parsers, all W3C built-ins, and aggregates.
 - `parser.blood` — `SparqlParser` builder, top-level entry points (`parse_query`, `parse_query_with_base`, `parse_update`, `parse_update_with_base`), query forms, `GroupGraphPattern`, `TriplesBlock`, and Update forms.
 - `format.blood` — Canonical round-trip SPARQL 1.1 and Jena SSE formatters.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `spargebra` 0.4.9 using identical fixtures, identical FNV-1a 64-bit output checksums (`1631658204910067815`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 104-sparql-parser Benchmark Workload (W3C SPARQL 1.1 Query Parsing & Algebra Construction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.686 ms/call | 2.551 ms/call | **Blood 3.72× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2168 KiB | 2432 KiB | -11% |
+| **Native ELF binary** (stripped release) | 409.8 KiB | 684.7 KiB | -40% |
+| **Release build time** (cold) | 3.5s | 11.6s | 3.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.478 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 323.9 KiB / **91.4 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 178.3 KiB / **64.4 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.99s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.72× faster natively** (`0.686 ms` vs `2.551 ms`) and Blood runs **100% freestanding in WASM32** (`1.478 ms`, `64.4 KiB` `Oz` gz, `0` host imports), whereas `spargebra` 0.4.9 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -40% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
