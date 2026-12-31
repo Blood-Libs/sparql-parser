@@ -1,0 +1,154 @@
+/// Comprehensive W3C SPARQL 1.1 Query parsing and algebra tests.
+namespace sparql_parser
+
+test "query: basic SELECT projection and BGP" {
+    let q: Query = parse_query("SELECT ?s ?p ?o WHERE { ?s ?p ?o . }")?
+    assert q.to_sse() == "(project (?s ?p ?o) (bgp (triple ?s ?p ?o)))"
+    assert q.to_sparql() == "SELECT ?s ?p ?o WHERE { ?s ?p ?o . }"
+}
+
+test "query: SELECT DISTINCT, REDUCED, star sorting, and dollar variables" {
+    let q1: Query = parse_query("SELECT DISTINCT * WHERE { $$o <http://ex.org/p> ?a . }")?
+    assert q1.to_sse() == "(distinct (project (?a ?o) (bgp (triple ?o <http://ex.org/p> ?a))))"
+
+    let q2: Query = parse_query("SELECT REDUCED ?x WHERE { ?x a <http://ex.org/Thing> }")?
+    assert q2.to_sse() == "(reduced (project (?x) (bgp (triple ?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Thing>))))"
+}
+
+test "query: BASE and RFC 3986 relative IRI resolution" {
+    let q: Query = parse_query(
+        "BASE <http://example.org/a/b/c?q=1#f>\nSELECT * WHERE { <d> <../e> <./g> . </root> <#frag> <?nq> }"
+    )?
+    assert q.base_iri() is .Some(b) && b == "http://example.org/a/b/c?q=1#f"
+    assert q.to_sse().contains("<http://example.org/a/b/d>")
+    assert q.to_sse().contains("<http://example.org/a/e>")
+    assert q.to_sse().contains("<http://example.org/a/b/g>")
+    assert q.to_sse().contains("<http://example.org/root>")
+    assert q.to_sse().contains("<http://example.org/a/b/c?q=1#frag>")
+    assert q.to_sse().contains("<http://example.org/a/b/c?nq>")
+    let q2: Query = parse_query_with_base("SELECT * WHERE { <s> <p> <../o> }", "http://example.com/dir/sub/")?
+    assert q2.to_sse() == "(base <http://example.com/dir/sub/> (project () (bgp (triple <http://example.com/dir/sub/s> <http://example.com/dir/sub/p> <http://example.com/dir/o>))))"
+}
+
+test "query: PREFIX declarations including empty prefix, keyword prefix, and >16 SecureMap promotion" {
+    let q1: Query = parse_query(
+        "PREFIX : <http://default.example/>\nPREFIX select: <http://kw.example/>\nSELECT ?x WHERE { ?x :rel select:val\\.esc . }"
+    )?
+    assert q1.to_sse() == "(project (?x) (bgp (triple ?x <http://default.example/rel> <http://kw.example/val.esc>)))"
+
+    // 20 prefixes triggers PrefixTable promotion to HashDoS-safe std.SecureMap
+    let many: str = "PREFIX p0: <http://ex.org/0/> PREFIX p1: <http://ex.org/1/> PREFIX p2: <http://ex.org/2/> PREFIX p3: <http://ex.org/3/> PREFIX p4: <http://ex.org/4/> PREFIX p5: <http://ex.org/5/> PREFIX p6: <http://ex.org/6/> PREFIX p7: <http://ex.org/7/> PREFIX p8: <http://ex.org/8/> PREFIX p9: <http://ex.org/9/> PREFIX p10: <http://ex.org/10/> PREFIX p11: <http://ex.org/11/> PREFIX p12: <http://ex.org/12/> PREFIX p13: <http://ex.org/13/> PREFIX p14: <http://ex.org/14/> PREFIX p15: <http://ex.org/15/> PREFIX p16: <http://ex.org/16/> PREFIX p17: <http://ex.org/17/> PREFIX p18: <http://ex.org/18/> PREFIX p19: <http://ex.org/19/> SELECT ?x WHERE { p0:a p18:b p19:c . p19:c p5:d ?x }"
+    let q2: Query = parse_query(many)?
+    assert q2.to_sse() == "(project (?x) (bgp (triple <http://ex.org/0/a> <http://ex.org/18/b> <http://ex.org/19/c>) (triple <http://ex.org/19/c> <http://ex.org/5/d> ?x)))"
+}
+
+test "query: dataset clauses FROM and FROM NAMED" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?s FROM ex:g1 FROM NAMED ex:g2 FROM NAMED ex:g3 WHERE { ?s a ex:Item }"
+    )?
+    let .Some(ds) = q.dataset() else { assert false; return }
+    assert ds.default_graphs.len() == 1u64
+    assert ds.default_graphs[0u64].iri == "http://ex.org/g1"
+    let .Some(ng) = ds.named_graphs else { assert false; return }
+    assert ng.len() == 2u64
+    assert ng[0u64].iri == "http://ex.org/g2"
+    assert ng[1u64].iri == "http://ex.org/g3"
+}
+
+test "query: triple syntax sugar (; , [] [...] (...) () literals and comments)" {
+    let q: Query = parse_query(
+        "# Leading comment\nPREFIX ex: <http://ex.org/>\nSELECT ?s ?o WHERE {\n  ?s a ex:Person ;\n     ex:name \"Ana\"@PT-BR, 'Bob' ;\n     ex:age 42, -7, +3.14, 1.5e-2 ;\n     ex:active true, false ;\n     ex:bio \"\"\"line1\nline2\"\"\" ;\n     ex:esc \"\\t\\n\\u0041\\U00000042\" ;\n     ex:addr [ ex:city \"SP\" ] ;\n     ex:list ( 1 2 ) ;\n     ex:empty () ;\n     ex:anon [] ;\n     ex:typed \"2026\"^^ex:Year ;\n     ex:o ?o ; # trailing semicolon\n}"
+    )?
+    let reparsed: Query = parse_query(q.to_sparql())?
+    assert reparsed == q
+}
+
+test "query: OPTIONAL with inner FILTER becomes LeftJoin expression" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?s ?p WHERE { ?s ex:a ?x OPTIONAL { ?s ex:b ?p FILTER(?p > 10) FILTER(?p < 100) } }"
+    )?
+    assert q.to_sse() == "(project (?s ?p) (leftjoin (bgp (triple ?s <http://ex.org/a> ?x)) (bgp (triple ?s <http://ex.org/b> ?p)) (&& (> ?p \"10\"^^<http://www.w3.org/2001/XMLSchema#integer>) (< ?p \"100\"^^<http://www.w3.org/2001/XMLSchema#integer>))))"
+}
+
+test "query: UNION, MINUS, BIND, VALUES, GRAPH, SERVICE SILENT" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?s ?k WHERE {\n  VALUES (?s ?t) { (ex:a 1) (ex:b UNDEF) }\n  { ?s ex:p ?v } UNION { ?s ex:q ?v } UNION { ?s ex:r ?v }\n  GRAPH ?g { ?s ex:tag ?tag }\n  SERVICE SILENT ex:ep { ?s ex:ext ?e }\n  MINUS { ?s ex:banned true }\n  BIND(CONCAT(STR(?v), \"!\") AS ?k)\n  FILTER(BOUND(?k))\n}"
+    )?
+    let s: str = q.to_sparql()
+    let q2: Query = parse_query(s)?
+    assert q2 == q
+}
+
+test "query: subqueries, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?dept (COUNT(?emp) AS ?n) (AVG(?sal) AS ?avg_sal) WHERE {\n  { SELECT DISTINCT ?emp ?dept ?sal WHERE { ?emp ex:dept ?dept ; ex:salary ?sal } LIMIT 500 OFFSET 10 }\n}\nGROUP BY ?dept\nHAVING (COUNT(?emp) >= 3 && AVG(?sal) > 5000)\nORDER BY DESC(?avg_sal) ASC(?dept)\nOFFSET 5\nLIMIT 20"
+    )?
+    let q_str: str = q.to_sparql()
+    let q_rt: Query = parse_query(q_str)?
+    assert q_rt.to_sparql().len() > 0u64
+}
+
+test "query: CONSTRUCT explicit template and CONSTRUCT WHERE shorthand" {
+    let q1: Query = parse_query(
+        "PREFIX foaf: <http://xmlns.com/foaf/0.1/>\nCONSTRUCT { ?x foaf:knows ?y } WHERE { ?y foaf:knows ?x } ORDER BY ?x LIMIT 10"
+    )?
+    assert q1 is .Construct { template, .. } && template.len() == 1u64
+    let q1_rt: Query = parse_query(q1.to_sparql())?
+    assert q1_rt == q1
+
+    let q2: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nCONSTRUCT WHERE { ?s ex:p ?o . } LIMIT 5"
+    )?
+    assert q2 is .Construct { template, .. } && template.len() == 1u64
+    let q2_rt: Query = parse_query(q2.to_sparql())?
+    assert q2_rt == q2
+}
+
+test "query: DESCRIBE star, vars, IRIs, and ASK" {
+    let d1: Query = parse_query("PREFIX ex: <http://ex.org/>\nDESCRIBE ex:item1 ?x WHERE { ?x ex:related ex:item1 } LIMIT 5")?
+    assert d1 is .Describe { .. }
+    let d1_rt: Query = parse_query(d1.to_sparql())?
+    assert d1_rt.to_sparql() == d1.to_sparql()
+
+    let d2: Query = parse_query("DESCRIBE * WHERE { ?s ?p ?o }")?
+    assert d2 is .Describe { .. }
+    assert parse_query(d2.to_sparql())? == d2
+
+    let d3: Query = parse_query("DESCRIBE <http://example.org/resource>")?
+    assert d3 is .Describe { .. }
+
+    let a1: Query = parse_query("PREFIX ex: <http://ex.org/>\nASK FROM ex:g1 WHERE { ex:a ex:b ex:c }")?
+    assert a1 is .Ask { .. }
+    assert parse_query(a1.to_sparql())? == a1
+}
+
+test "query: SparqlParser builder with preset base, prefix, and custom aggregate" {
+    let sp: SparqlParser = SparqlParser.new()
+        .with_base_iri("http://base.example/")?
+        .with_prefix("ex", "http://ex.example/")?
+        .with_custom_aggregate("http://ex.example/median")?
+    let q: Query = sp.parse_query("SELECT (ex:median(?v) AS ?m) WHERE { <item> ex:val ?v }")?
+    assert q.base_iri() is .Some(b) && b == "http://base.example/"
+    assert q is .Select { .. }
+}
+
+test "query: edge cases (GROUP BY expr, Unicode vars, long strings with inner quotes, empty VALUES, LIMIT 0)" {
+    let q1: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?yr (COUNT(?s) AS ?n) WHERE { ?s ex:date ?d } GROUP BY (YEAR(?d) AS ?yr) ORDER BY ?yr LIMIT 0 OFFSET 0"
+    )?
+    assert q1 is .Select { .. }
+
+    let q2: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?título WHERE { ?s ex:nome \"São Paulo\"@pt-BR ; ex:note '''has 'one' and ''two'' quotes''' ; ex:desc \"\"\"has \"one\" and \"\"two\"\" quotes\"\"\" ; ex:t ?título . VALUES () { () } }"
+    )?
+    let rt2: Query = parse_query(q2.to_sparql())?
+    assert rt2 == q2
+
+    // Trailing VALUES clause on SELECT
+    let q3: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?x ?y WHERE { ?x ex:p ?y } VALUES ?x { ex:a ex:b ex:c }"
+    )?
+    assert q3.to_sse().contains("(table (vars ?x)")
+    let rt3: Query = parse_query(q3.to_sparql())?
+    assert rt3 == q3
+}

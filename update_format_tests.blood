@@ -1,0 +1,113 @@
+/// W3C SPARQL 1.1 Update, canonical formatter round-trip, and syntax/semantic error tests.
+namespace sparql_parser
+
+test "update: LOAD, CLEAR, DROP, CREATE, ADD, MOVE, COPY" {
+    let u: Update = parse_update(
+        "PREFIX ex: <http://ex.org/>\nLOAD SILENT ex:doc INTO GRAPH ex:g1 ;\nLOAD ex:doc2 ;\nCLEAR DEFAULT ;\nCLEAR SILENT NAMED ;\nDROP ALL ;\nDROP SILENT GRAPH ex:g1 ;\nCREATE GRAPH ex:g2 ;\nCREATE SILENT GRAPH ex:g3 ;\nADD DEFAULT TO ex:g2 ;\nMOVE SILENT GRAPH ex:g2 TO GRAPH ex:g3 ;\nCOPY ex:g3 TO DEFAULT ;"
+    )?
+    assert u.operations.len() == 11u64
+    let rt: Update = parse_update(u.to_sparql())?
+    assert rt == u
+
+    // Desugaring ADD/MOVE/COPY into canonical graph operations
+    let expanded: Vec<UpdateOperation> = u.to_graph_operations()
+    // 8 base ops + 1 (ADD) + 3 (MOVE) + 2 (COPY) = 14
+    assert expanded.len() == 14u64
+    assert u.to_sse().starts_with("(update (load silent ")
+}
+
+test "update: INSERT DATA, DELETE DATA, DELETE WHERE, and Modify (WITH/DELETE/INSERT/USING/WHERE)" {
+    let u: Update = parse_update(
+        "PREFIX ex: <http://ex.org/>\nINSERT DATA { ex:s ex:p \"hello\"@en . _:b1 ex:q 42 . GRAPH ex:g1 { ex:a a ex:T } } ;\nDELETE DATA { ex:s ex:p \"hello\"@en . GRAPH ex:g1 { ex:a a ex:T } } ;\nDELETE WHERE { ?s ex:old ?o . GRAPH ex:g1 { ?s ex:tmp ?t } } ;\nWITH ex:g2 DELETE { ?s ex:p ?old } INSERT { ?s ex:p ?new } WHERE { ?s ex:p ?old . BIND(CONCAT(?old, \"_v2\") AS ?new) } ;\nDELETE { GRAPH ?g { ?s ex:x ?o } } INSERT { GRAPH ?g { ?s ex:y ?o } } USING ex:d1 USING NAMED ex:n1 WHERE { GRAPH ?g { ?s ex:x ?o } }"
+    )?
+    assert u.operations.len() == 5u64
+    let rt: Update = parse_update(u.to_sparql())?
+    assert rt == u
+}
+
+test "update: prologue between semicolon-separated update operations" {
+    let u: Update = parse_update(
+        "PREFIX a: <http://a.example/>\nINSERT DATA { a:s a:p a:o } ;\nPREFIX b: <http://b.example/>\nDELETE DATA { b:s b:p b:o }"
+    )?
+    assert u.operations.len() == 2u64
+    let rt: Update = parse_update(u.to_sparql())?
+    assert rt == u
+}
+
+test "errors: syntax, lexer, IRI, prefix, and semantic validation" {
+    // Empty query
+    assert (try parse_query("")).is_err()
+    // Trailing junk
+    assert (try parse_query("SELECT * WHERE { ?s ?p ?o } EXTRA")).is_err()
+    // Unterminated string
+    assert (try parse_query("SELECT * WHERE { ?s <http://ex.org/p> \"unterminated }")).is_err()
+    // Invalid escape
+    assert (try parse_query("SELECT * WHERE { ?s <http://ex.org/p> \"bad\\q\" }")).is_err()
+    // Unknown prefix
+    assert (try parse_query("SELECT * WHERE { foo:bar <http://ex.org/p> ?o }")).is_err()
+    // Relative IRI without BASE
+    assert (try parse_query("SELECT * WHERE { <rel> <http://ex.org/p> ?o }")).is_err()
+    // Invalid language tag
+    assert (try parse_query("SELECT * WHERE { ?s <http://ex.org/p> \"hi\"@123 }")).is_err()
+    // SELECT * with GROUP BY
+    assert (try parse_query("SELECT * WHERE { ?s <http://ex.org/p> ?o } GROUP BY ?s")).is_err()
+    // Duplicate variable in SELECT
+    assert (try parse_query("SELECT ?s ?s WHERE { ?s <http://ex.org/p> ?o }")).is_err()
+    // BIND overriding already-in-scope variable
+    assert (try parse_query("SELECT ?s WHERE { ?s <http://ex.org/p> ?o . BIND(1 AS ?s) }")).is_err()
+    // VALUES row arity mismatch
+    assert (try parse_query("SELECT * WHERE { VALUES (?a ?b) { (1) } }")).is_err()
+    // VALUES duplicate variable
+    assert (try parse_query("SELECT * WHERE { VALUES (?a ?a) { (1 2) } }")).is_err()
+    // Shared blank node label across separate BGPs
+    assert (try parse_query("SELECT * WHERE { _:b1 <http://ex.org/p> 1 . OPTIONAL { _:b1 <http://ex.org/q> 2 } }")).is_err()
+    // Variables forbidden in INSERT DATA
+    assert (try parse_update("INSERT DATA { ?s <http://ex.org/p> <http://ex.org/o> }")).is_err()
+    // Blank nodes forbidden in DELETE DATA
+    assert (try parse_update("DELETE DATA { _:b1 <http://ex.org/p> <http://ex.org/o> }")).is_err()
+    // Blank nodes forbidden in DELETE WHERE
+    assert (try parse_update("DELETE WHERE { _:b1 <http://ex.org/p> ?o }")).is_err()
+    // Shared blank node across two INSERT DATA blocks
+    assert (try parse_update("INSERT DATA { _:b1 <http://ex.org/p> 1 } ; INSERT DATA { _:b1 <http://ex.org/q> 2 }")).is_err()
+    // Error formatting is non-empty
+    let err_res: Result<Query, SparqlError> = try parse_query("SELECT")
+    assert err_res is .Err(e) && e.format().len() > 0u64
+}
+
+test "errors: MAX_DEPTH guard rejects deeply nested groups and expressions" {
+    let deep_gp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    deep_gp.push_str("SELECT * WHERE ")
+    for _ in 0u64..140u64 {
+        deep_gp.push_byte(0x7Bu8)
+    }
+    deep_gp.push_str("?s ?p ?o")
+    for _ in 0u64..140u64 {
+        deep_gp.push_byte(0x7Du8)
+    }
+    let q_str: str = deep_gp.to_str()?
+    let res: Result<Query, SparqlError> = try parse_query(q_str)
+    assert res is .Err(.MaxDepthExceeded { .. })
+
+    let deep_ex: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    deep_ex.push_str("SELECT * WHERE { ?s ?p ?o FILTER")
+    for _ in 0u64..140u64 {
+        deep_ex.push_byte(0x28u8)
+    }
+    deep_ex.push_str("?o = 1")
+    for _ in 0u64..140u64 {
+        deep_ex.push_byte(0x29u8)
+    }
+    deep_ex.push_byte(0x7Du8)
+    let q2_str: str = deep_ex.to_str()?
+    let res2: Result<Query, SparqlError> = try parse_query(q2_str)
+    assert res2 is .Err(.MaxDepthExceeded { .. })
+}
+
+test "format round-trip: chained property-path sequences preserve blank-node scope" {
+    let q: Query = parse_query(
+        "PREFIX wd: <http://www.wikidata.org/entity/> PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> SELECT DISTINCT ?node ?other WHERE { ?node wdt:P31/wdt:P279* wd:Q42 . ?node wdt:P17/wdt:P131?/wdt:P361* ?hop . ?hop !(rdf:type | rdfs:label | ^foaf:homepage) ?other . }"
+    )?
+    let formatted: str = q.to_sparql()
+    let q2: Query = parse_query(formatted)?
+    assert q2.to_sse() == q.to_sse()
+}

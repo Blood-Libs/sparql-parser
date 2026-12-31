@@ -1,0 +1,698 @@
+/// RFC 3986 IRI validation & resolution, SPARQL 1.1 escape decoding, and BCP-47 language tags.
+namespace sparql_parser
+
+/// Hexadecimal digit value lookup table (`0..15`, or `255` for non-hex bytes).
+pub const HEX_VAL: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// ASCII lowercase table (maps `'A'..'Z'` to `'a'..'z'`, identity for all other bytes).
+pub const ASCII_LOWER: [u8; 256] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3Au8, 0x3Bu8, 0x3Cu8, 0x3Du8, 0x3Eu8, 0x3Fu8,
+    0x40u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8, 0x6Au8, 0x6Bu8, 0x6Cu8, 0x6Du8, 0x6Eu8, 0x6Fu8,
+    0x70u8, 0x71u8, 0x72u8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x5Bu8, 0x5Cu8, 0x5Du8, 0x5Eu8, 0x5Fu8,
+    0x60u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8, 0x6Au8, 0x6Bu8, 0x6Cu8, 0x6Du8, 0x6Eu8, 0x6Fu8,
+    0x70u8, 0x71u8, 0x72u8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x7Bu8, 0x7Cu8, 0x7Du8, 0x7Eu8, 0x7Fu8,
+    0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8,
+    0x90u8, 0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9Au8, 0x9Bu8, 0x9Cu8, 0x9Du8, 0x9Eu8, 0x9Fu8,
+    0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xA9u8, 0xAAu8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8,
+    0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8, 0xB8u8, 0xB9u8, 0xBAu8, 0xBBu8, 0xBCu8, 0xBDu8, 0xBEu8, 0xBFu8,
+    0xC0u8, 0xC1u8, 0xC2u8, 0xC3u8, 0xC4u8, 0xC5u8, 0xC6u8, 0xC7u8, 0xC8u8, 0xC9u8, 0xCAu8, 0xCBu8, 0xCCu8, 0xCDu8, 0xCEu8, 0xCFu8,
+    0xD0u8, 0xD1u8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8, 0xD7u8, 0xD8u8, 0xD9u8, 0xDAu8, 0xDBu8, 0xDCu8, 0xDDu8, 0xDEu8, 0xDFu8,
+    0xE0u8, 0xE1u8, 0xE2u8, 0xE3u8, 0xE4u8, 0xE5u8, 0xE6u8, 0xE7u8, 0xE8u8, 0xE9u8, 0xEAu8, 0xEBu8, 0xECu8, 0xEDu8, 0xEEu8, 0xEFu8,
+    0xF0u8, 0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8, 0xFAu8, 0xFBu8, 0xFCu8, 0xFDu8, 0xFEu8, 0xFFu8,
+]
+
+/// Table marking disallowed bytes inside a decoded IRI (`1` = disallowed, `0` = allowed).
+/// Disallows `0x00..=0x20`, `<`, `>`, `"`, `{`, `}`, `|`, `^`, `` ` ``, `\`, `0x7F`.
+priv const IRI_BAD: [u8; 256] = [
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    let lo: u8 = b | 0x20u8
+    lo >= 0x61u8 && lo <= 0x7Au8
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+@inline(always)
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x2Bu8 || b == 0x2Du8 || b == 0x2Eu8
+}
+
+/// Find the colon index ending a valid RFC 3986 scheme at the start of `bytes`, or `Option.None`.
+pub fn find_iri_scheme_colon(bytes: [u8]) -> Option<u64> {
+    let n: u64 = bytes.len()
+    if n < 2u64 || !is_ascii_alpha(bytes[0u64]) {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x3Au8 {
+            return .Some(i)
+        }
+        if !is_scheme_char(b) {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Zero-allocation check whether `bytes` is a syntactically valid absolute IRI reference
+/// (valid scheme, no disallowed IRI characters, valid `%XX` escapes).
+pub fn is_valid_iri_bytes(bytes: [u8]) -> bool {
+    if find_iri_scheme_colon(bytes) is .None {
+        return false
+    }
+    is_valid_iri_ref_bytes(bytes)
+}
+
+/// Zero-allocation check whether `bytes` is a syntactically valid IRI reference (absolute or relative).
+pub fn is_valid_iri_ref_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if IRI_BAD[b.to_u64()] != 0u8 {
+            return false
+        }
+        if b == 0x25u8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            if HEX_VAL[bytes[i + 1u64].to_u64()] == 255u8 || HEX_VAL[bytes[i + 2u64].to_u64()] == 255u8 {
+                return false
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Zero-allocation check whether `s` is a valid absolute IRI.
+pub fn is_valid_iri(s: str) -> bool {
+    is_valid_iri_bytes(s)
+}
+
+/// Zero-allocation check whether `bytes` is a valid SPARQL 1.1 language tag (`[a-zA-Z]+ ('-' [a-zA-Z0-9]+)*`).
+pub fn is_valid_lang_tag_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    let seg_len: u64 = 0u64
+    while i < n && is_ascii_alpha(bytes[i]) {
+        i += 1u64
+        seg_len += 1u64
+    }
+    if seg_len == 0u64 || seg_len > 8u64 {
+        return false
+    }
+    while i < n {
+        if bytes[i] != 0x2Du8 {
+            return false
+        }
+        i += 1u64
+        let sub_len: u64 = 0u64
+        while i < n && (is_ascii_alpha(bytes[i]) || is_ascii_digit(bytes[i])) {
+            i += 1u64
+            sub_len += 1u64
+        }
+        if sub_len == 0u64 || sub_len > 8u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation check whether `s` is a valid language tag.
+pub fn is_valid_lang_tag(s: str) -> bool {
+    is_valid_lang_tag_bytes(s)
+}
+
+/// Validate and normalize a language tag slice to ASCII lowercase.
+pub fn normalize_lang_tag(src: [u8], start: u64, end: u64, at: u64) -> str fails { SparqlError } {
+    let slice: [u8] = src[start..end]
+    if !is_valid_lang_tag_bytes(slice) {
+        fail .InvalidLanguageTag { at }
+    }
+    let has_upper: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b >= 0x41u8 && b <= 0x5Au8 {
+            has_upper = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_upper {
+        return std.text.from_utf8_slice(slice) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let j: u64 = start
+    while j < end {
+        out.push_byte(ASCII_LOWER[src[j].to_u64()])
+        j += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Push a validated Unicode scalar value (`0..=0x10FFFF`, excluding UTF-16 surrogates) as UTF-8 into `out`.
+priv fn push_unicode_utf8(mut out: std.bytes.Bytes, cp: u32, at: u64) fails { SparqlError } {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .InvalidEscape { at }
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Read `count` hex digits from `src[pos..pos+count]` into a `u32`.
+priv fn parse_hex_u32(src: [u8], pos: u64, count: u64, at: u64) -> u32 fails { SparqlError } {
+    if pos + count > src.len() {
+        fail .InvalidEscape { at }
+    }
+    let val: u32 = 0u32
+    for k in 0u64..count {
+        let d: u8 = HEX_VAL[src[pos + k].to_u64()]
+        if d == 255u8 {
+            fail .InvalidEscape { at }
+        }
+        val = (val << 4u32) | d.to_u32()
+    }
+    val
+}
+
+/// Unescape SPARQL 1.1 `IRIREF` interior (`\uXXXX` and `\UXXXXXXXX`).
+pub fn unescape_iri_slice(src: [u8], start: u64, end: u64, at: u64) -> str fails { SparqlError } {
+    let has_bs: bool = false
+    let scan: u64 = start
+    while scan < end {
+        if src[scan] == 0x5Cu8 {
+            has_bs = true
+            break
+        }
+        scan += 1u64
+    }
+    if !has_bs {
+        return std.text.from_utf8_slice(src[start..end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b == 0x5Cu8 {
+            if i + 1u64 >= end {
+                fail .InvalidEscape { at: i }
+            }
+            let esc: u8 = src[i + 1u64]
+            if esc == 0x75u8 {
+                if i + 6u64 > end {
+                    fail .InvalidEscape { at: i }
+                }
+                let cp: u32 = parse_hex_u32(src, i + 2u64, 4u64, i)?
+                push_unicode_utf8(mut out, cp, i)?
+                i += 6u64
+            } else if esc == 0x55u8 {
+                if i + 10u64 > end {
+                    fail .InvalidEscape { at: i }
+                }
+                let cp: u32 = parse_hex_u32(src, i + 2u64, 8u64, i)?
+                push_unicode_utf8(mut out, cp, i)?
+                i += 10u64
+            } else {
+                fail .InvalidEscape { at: i }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Unescape SPARQL 1.1 string literal interior (`\t`, `\b`, `\n`, `\r`, `\f`, `\"`, `\'`, `\\`, `\uXXXX`, `\UXXXXXXXX`).
+pub fn unescape_string_slice(src: [u8], start: u64, end: u64, at: u64) -> str fails { SparqlError } {
+    let has_bs: bool = false
+    let scan: u64 = start
+    while scan < end {
+        if src[scan] == 0x5Cu8 {
+            has_bs = true
+            break
+        }
+        scan += 1u64
+    }
+    if !has_bs {
+        return std.text.from_utf8_slice(src[start..end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b == 0x5Cu8 {
+            if i + 1u64 >= end {
+                fail .InvalidEscape { at: i }
+            }
+            let esc: u8 = src[i + 1u64]
+            if esc == 0x74u8 {
+                out.push_byte(0x09u8)
+                i += 2u64
+            } else if esc == 0x62u8 {
+                out.push_byte(0x08u8)
+                i += 2u64
+            } else if esc == 0x6Eu8 {
+                out.push_byte(0x0Au8)
+                i += 2u64
+            } else if esc == 0x72u8 {
+                out.push_byte(0x0Du8)
+                i += 2u64
+            } else if esc == 0x66u8 {
+                out.push_byte(0x0Cu8)
+                i += 2u64
+            } else if esc == 0x22u8 {
+                out.push_byte(0x22u8)
+                i += 2u64
+            } else if esc == 0x27u8 {
+                out.push_byte(0x27u8)
+                i += 2u64
+            } else if esc == 0x5Cu8 {
+                out.push_byte(0x5Cu8)
+                i += 2u64
+            } else if esc == 0x75u8 {
+                if i + 6u64 > end {
+                    fail .InvalidEscape { at: i }
+                }
+                let cp: u32 = parse_hex_u32(src, i + 2u64, 4u64, i)?
+                push_unicode_utf8(mut out, cp, i)?
+                i += 6u64
+            } else if esc == 0x55u8 {
+                if i + 10u64 > end {
+                    fail .InvalidEscape { at: i }
+                }
+                let cp: u32 = parse_hex_u32(src, i + 2u64, 8u64, i)?
+                push_unicode_utf8(mut out, cp, i)?
+                i += 10u64
+            } else {
+                fail .InvalidEscape { at: i }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Append `PN_LOCAL` slice into `out`, stripping `\` before `PN_LOCAL_ESC` characters.
+pub fn append_unescaped_pn_local(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = src[i]
+        if b == 0x5Cu8 && i + 1u64 < end {
+            out.push_byte(src[i + 1u64])
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+}
+
+/// Parsed byte-range components of an IRI reference per RFC 3986 §3.
+@derive(Eq)
+priv struct IriParts {
+    has_scheme: bool,
+    scheme_end: u64,
+    has_authority: bool,
+    auth_start: u64,
+    auth_end: u64,
+    path_start: u64,
+    path_end: u64,
+    has_query: bool,
+    query_start: u64,
+    query_end: u64,
+    has_fragment: bool,
+    frag_start: u64,
+    frag_end: u64,
+}
+
+priv fn split_iri_parts(bytes: [u8]) -> IriParts {
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    let has_scheme: bool = false
+    let scheme_end: u64 = 0u64
+
+    if find_iri_scheme_colon(bytes) is .Some(colon) {
+        has_scheme = true
+        scheme_end = colon
+        pos = colon + 1u64
+    }
+
+    let has_authority: bool = false
+    let auth_start: u64 = pos
+    let auth_end: u64 = pos
+    if pos + 1u64 < n && bytes[pos] == 0x2Fu8 && bytes[pos + 1u64] == 0x2Fu8 {
+        has_authority = true
+        pos += 2u64
+        auth_start = pos
+        while pos < n && bytes[pos] != 0x2Fu8 && bytes[pos] != 0x3Fu8 && bytes[pos] != 0x23u8 {
+            pos += 1u64
+        }
+        auth_end = pos
+    }
+
+    let path_start: u64 = pos
+    while pos < n && bytes[pos] != 0x3Fu8 && bytes[pos] != 0x23u8 {
+        pos += 1u64
+    }
+    let path_end: u64 = pos
+
+    let has_query: bool = false
+    let query_start: u64 = pos
+    let query_end: u64 = pos
+    if pos < n && bytes[pos] == 0x3Fu8 {
+        has_query = true
+        pos += 1u64
+        query_start = pos
+        while pos < n && bytes[pos] != 0x23u8 {
+            pos += 1u64
+        }
+        query_end = pos
+    }
+
+    let has_fragment: bool = false
+    let frag_start: u64 = pos
+    let frag_end: u64 = pos
+    if pos < n && bytes[pos] == 0x23u8 {
+        has_fragment = true
+        pos += 1u64
+        frag_start = pos
+        frag_end = n
+    }
+
+    IriParts {
+        has_scheme,
+        scheme_end,
+        has_authority,
+        auth_start,
+        auth_end,
+        path_start,
+        path_end,
+        has_query,
+        query_start,
+        query_end,
+        has_fragment,
+        frag_start,
+        frag_end,
+    }
+}
+
+/// True if `bytes[start..end]` contains dot segments that need RFC 3986 §5.2.4 removal.
+priv fn path_needs_dot_removal(bytes: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if bytes[i] == 0x2Eu8 {
+            let at_seg_start: bool = i == start || bytes[i - 1u64] == 0x2Fu8
+            if at_seg_start {
+                if i + 1u64 == end || bytes[i + 1u64] == 0x2Fu8 {
+                    return true
+                }
+                if bytes[i + 1u64] == 0x2Eu8 && (i + 2u64 == end || bytes[i + 2u64] == 0x2Fu8) {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Pop the last segment (and its preceding `/` if present) from `out`.
+priv fn pop_last_segment(mut out: std.bytes.Bytes, path_origin: u64) {
+    let len: u64 = out.len()
+    if len <= path_origin {
+        return
+    }
+    let view_b: [u8] = out.view_of()
+    let cut: u64 = len
+    while cut > path_origin {
+        cut -= 1u64
+        if view_b[cut] == 0x2Fu8 {
+            break
+        }
+    }
+    let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cut)
+    kept.push_bytes(view_b[0u64..cut])
+    out = kept
+}
+
+/// RFC 3986 §5.2.4 `remove_dot_segments`, writing the normalized path into `out`.
+priv fn append_removed_dot_segments(mut out: std.bytes.Bytes, path: [u8]) {
+    let n: u64 = path.len()
+    let path_origin: u64 = out.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        // Rule A: prefix "../" or "./"
+        if path[i] == 0x2Eu8 {
+            if i + 2u64 < n && path[i + 1u64] == 0x2Eu8 && path[i + 2u64] == 0x2Fu8 {
+                i += 3u64
+                continue
+            }
+            if i + 1u64 < n && path[i + 1u64] == 0x2Fu8 {
+                i += 2u64
+                continue
+            }
+            // Rule D: "." or ".." alone
+            if i + 1u64 == n {
+                i += 1u64
+                continue
+            }
+            if i + 2u64 == n && path[i + 1u64] == 0x2Eu8 {
+                i += 2u64
+                continue
+            }
+        }
+        // Rule B: "/./" or "/."
+        if path[i] == 0x2Fu8 && i + 1u64 < n && path[i + 1u64] == 0x2Eu8 {
+            if i + 2u64 < n && path[i + 2u64] == 0x2Fu8 {
+                // replace "/./" with "/"
+                i += 2u64
+                continue
+            }
+            if i + 2u64 == n {
+                // replace "/." with "/"
+                out.push_byte(0x2Fu8)
+                i += 2u64
+                continue
+            }
+            // Rule C: "/../" or "/.."
+            if i + 2u64 < n && path[i + 2u64] == 0x2Eu8 {
+                if i + 3u64 < n && path[i + 3u64] == 0x2Fu8 {
+                    pop_last_segment(mut out, path_origin)
+                    i += 3u64
+                    continue
+                }
+                if i + 3u64 == n {
+                    pop_last_segment(mut out, path_origin)
+                    out.push_byte(0x2Fu8)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        // Rule E: move first path segment (including initial '/' if any) to output
+        let seg_start: u64 = i
+        if path[i] == 0x2Fu8 {
+            i += 1u64
+        }
+        while i < n && path[i] != 0x2Fu8 {
+            i += 1u64
+        }
+        out.push_bytes(path[seg_start..i])
+    }
+}
+
+/// Resolve an IRI reference `raw` against an optional `base` IRI per RFC 3986 §5.2.
+/// Returns a validated absolute IRI string or fails with `SparqlError.InvalidIri`.
+pub fn resolve_iri(base: Option<str>, raw: str, at: u64) -> str fails { SparqlError } {
+    let rb: [u8] = raw
+    if !is_valid_iri_ref_bytes(rb) {
+        fail .InvalidIri { at, detail: "disallowed character or invalid percent-encoding" }
+    }
+    let rp: IriParts = split_iri_parts(rb)
+    if rp.has_scheme {
+        // Fast path: absolute IRI with no dot segments in path
+        if !path_needs_dot_removal(rb, rp.path_start, rp.path_end) {
+            return raw.clone()
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rb.len())
+        out.push_bytes(rb[0u64..rp.scheme_end])
+        out.push_byte(0x3Au8)
+        if rp.has_authority {
+            out.push_bytes("//")
+            out.push_bytes(rb[rp.auth_start..rp.auth_end])
+        }
+        append_removed_dot_segments(mut out, rb[rp.path_start..rp.path_end])
+        if rp.has_query {
+            out.push_byte(0x3Fu8)
+            out.push_bytes(rb[rp.query_start..rp.query_end])
+        }
+        if rp.has_fragment {
+            out.push_byte(0x23u8)
+            out.push_bytes(rb[rp.frag_start..rp.frag_end])
+        }
+        return out.to_str() catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    }
+
+    let .Some(base_str) = base else {
+        fail .InvalidIri { at, detail: "relative IRI without BASE declaration" }
+    }
+    let bb: [u8] = base_str
+    let bp: IriParts = split_iri_parts(bb)
+    if !bp.has_scheme {
+        fail .InvalidIri { at, detail: "BASE IRI must have a scheme" }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bb.len() + rb.len() + 2u64)
+    // T.scheme = Base.scheme
+    out.push_bytes(bb[0u64..bp.scheme_end])
+    out.push_byte(0x3Au8)
+
+    if rp.has_authority {
+        out.push_bytes("//")
+        out.push_bytes(rb[rp.auth_start..rp.auth_end])
+        append_removed_dot_segments(mut out, rb[rp.path_start..rp.path_end])
+        if rp.has_query {
+            out.push_byte(0x3Fu8)
+            out.push_bytes(rb[rp.query_start..rp.query_end])
+        }
+    } else {
+        if bp.has_authority {
+            out.push_bytes("//")
+            out.push_bytes(bb[bp.auth_start..bp.auth_end])
+        }
+        let r_path_len: u64 = rp.path_end - rp.path_start
+        if r_path_len == 0u64 {
+            out.push_bytes(bb[bp.path_start..bp.path_end])
+            if rp.has_query {
+                out.push_byte(0x3Fu8)
+                out.push_bytes(rb[rp.query_start..rp.query_end])
+            } else if bp.has_query {
+                out.push_byte(0x3Fu8)
+                out.push_bytes(bb[bp.query_start..bp.query_end])
+            }
+        } else {
+            if rb[rp.path_start] == 0x2Fu8 {
+                append_removed_dot_segments(mut out, rb[rp.path_start..rp.path_end])
+            } else {
+                // RFC 3986 §5.2.3 merge
+                let merged: std.bytes.Bytes = std.bytes.Bytes.with_capacity((bp.path_end - bp.path_start) + r_path_len + 1u64)
+                if bp.has_authority && bp.path_start == bp.path_end {
+                    merged.push_byte(0x2Fu8)
+                } else {
+                    // Find last '/' in base path
+                    let last_slash: u64 = bp.path_start
+                    let found_slash: bool = false
+                    let k: u64 = bp.path_end
+                    while k > bp.path_start {
+                        k -= 1u64
+                        if bb[k] == 0x2Fu8 {
+                            last_slash = k + 1u64
+                            found_slash = true
+                            break
+                        }
+                    }
+                    if found_slash {
+                        merged.push_bytes(bb[bp.path_start..last_slash])
+                    }
+                }
+                merged.push_bytes(rb[rp.path_start..rp.path_end])
+                append_removed_dot_segments(mut out, merged.view_of())
+            }
+            if rp.has_query {
+                out.push_byte(0x3Fu8)
+                out.push_bytes(rb[rp.query_start..rp.query_end])
+            }
+        }
+    }
+
+    if rp.has_fragment {
+        out.push_byte(0x23u8)
+        out.push_bytes(rb[rp.frag_start..rp.frag_end])
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+}

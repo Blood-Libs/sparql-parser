@@ -1,0 +1,70 @@
+/// W3C SPARQL 1.1 Expressions, Built-ins, Aggregates, and Property Path tests.
+namespace sparql_parser
+
+test "expr: operator precedence, unary, IN, NOT IN, tight less-than" {
+    let q: Query = parse_query(
+        "SELECT ?x WHERE { ?x <http://ex.org/v> ?v FILTER((?v + 2 * 3 - 1 / 2 >= 5 || ?v != 0) && ?v IN (1, 2, 3) && ?v NOT IN (4, 5) && !(?v < 0) && -?v < +?v) }"
+    )?
+    let rt: Query = parse_query(q.to_sparql())?
+    assert rt == q
+
+    // Tight `<` without whitespace before variable followed by `>`
+    let q2: Query = parse_query("SELECT ?a ?b ?c ?d WHERE { ?a <http://ex.org/p> ?b . ?c <http://ex.org/p> ?d FILTER(?a<?b&&?c>?d) }")?
+    assert q2.to_sse().contains("(< ?a ?b)")
+    assert q2.to_sse().contains("(> ?c ?d)")
+}
+
+test "expr: all W3C SPARQL 1.1 string, numeric, date, hash, RDF, and control built-ins" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?x\n  (IF(BOUND(?a), COALESCE(?a, ?b, \"fallback\"), \"none\") AS ?r1)\n  (CONCAT(UCASE(STR(?x)), LCASE(SUBSTR(STR(?a), 1, 3)), SUBSTR(STR(?a), 2)) AS ?r2)\n  (STRLEN(ENCODE_FOR_URI(STRBEFORE(STRAFTER(REPLACE(STR(?a), \"a\", \"b\", \"i\"), \"x\"), \"y\"))) AS ?r3)\n  (ABS(ROUND(CEIL(FLOOR(?n)) + RAND())) AS ?r4)\n  (YEAR(NOW()) + MONTH(?d) + DAY(?d) + HOURS(?d) + MINUTES(?d) + SECONDS(?d) AS ?r5)\n  (CONCAT(STR(TIMEZONE(?d)), TZ(?d), MD5(STR(?x)), SHA1(STR(?x)), SHA256(STR(?x)), SHA384(STR(?x)), SHA512(STR(?x))) AS ?r6)\n  (STRDT(STR(?a), ex:MyType) AS ?r7)\n  (STRLANG(STR(?a), \"en\") AS ?r8)\n  (IRI(STR(?x)) AS ?r9)\n  (URI(STR(?x)) AS ?r10)\n  (BNODE() AS ?r11)\n  (BNODE(STR(?a)) AS ?r12)\n  (UUID() AS ?r13)\n  (STRUUID() AS ?r14)\n  (ex:customFn(?x, 1, 2) AS ?r15)\nWHERE {\n  ?x ex:a ?a ; ex:b ?b ; ex:n ?n ; ex:d ?d .\n  FILTER(\n    sameTerm(?a, ?b) ||\n    isIRI(?x) && isURI(?x) && !isBLANK(?x) && isLITERAL(?a) && isNUMERIC(?n) &&\n    DATATYPE(?n) = <http://www.w3.org/2001/XMLSchema#integer> &&\n    LANGMATCHES(LANG(?a), \"en\") &&\n    STRSTARTS(STR(?a), \"pre\") && STRENDS(STR(?a), \"suf\") && CONTAINS(STR(?a), \"mid\") &&\n    REGEX(STR(?a), \"^pre.*suf$$\", \"i\") && REGEX(STR(?b), \"foo\") &&\n    EXISTS { ?x ex:flag true } && NOT EXISTS { ?x ex:deleted true }\n  )\n}"
+    )?
+    let rt: Query = parse_query(q.to_sparql())?
+    assert rt == q
+}
+
+test "expr: all W3C aggregates with DISTINCT, SEPARATOR, and deduplication" {
+    let q: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?g\n  (COUNT(*) AS ?c_all)\n  (COUNT(DISTINCT *) AS ?c_dall)\n  (COUNT(?v) AS ?c_v)\n  (COUNT(DISTINCT ?v) AS ?c_dv)\n  (SUM(?v) AS ?sum_v)\n  (MIN(?v) AS ?min_v)\n  (MAX(?v) AS ?max_v)\n  (AVG(DISTINCT ?v) AS ?avg_v)\n  (SAMPLE(?v) AS ?samp_v)\n  (GROUP_CONCAT(DISTINCT STR(?v); SEPARATOR = \", \") AS ?gc_sep)\n  (GROUP_CONCAT(?v) AS ?gc_def)\nWHERE { ?s ex:g ?g ; ex:v ?v }\nGROUP BY ?g\nHAVING (COUNT(?v) > 2)"
+    )?
+    // COUNT(?v) in SELECT and HAVING must deduplicate into a single aggregate binding!
+    if q is .Select { pattern, .. } {
+        // Walk down to Group node
+        let found_group_count: u64 = count_group_aggs(pattern)
+        assert found_group_count == 11u64
+    } else {
+        assert false
+    }
+}
+
+priv fn count_group_aggs(gp: GraphPattern) -> u64 {
+    match gp {
+        .Group { aggregates, .. } => aggregates.len(),
+        .Project { inner, .. } => count_group_aggs(inner.view()),
+        .Extend { inner, .. } => count_group_aggs(inner.view()),
+        .Filter { inner, .. } => count_group_aggs(inner.view()),
+        .OrderBy { inner, .. } => count_group_aggs(inner.view()),
+        .Distinct { inner } => count_group_aggs(inner.view()),
+        .Reduced { inner } => count_group_aggs(inner.view()),
+        .Slice { inner, .. } => count_group_aggs(inner.view()),
+        _ => 0u64,
+    }
+}
+
+test "paths: sequence, inverse, alternative, Kleene star/plus/opt, negated property sets" {
+    // Simple inverse desugars to flipped TriplePattern in BGP (spargebra 0.4.9 parity)
+    let q1: Query = parse_query("PREFIX foaf: <http://xmlns.com/foaf/0.1/>\nSELECT ?x ?y WHERE { ?x ^foaf:knows ?y }")?
+    assert q1.to_sse() == "(project (?x ?y) (bgp (triple ?y <http://xmlns.com/foaf/0.1/knows> ?x)))"
+
+    // Wikidata-style P31/P279* sequence desugars to Join(Bgp([?item P31 _:b0]), Path(_:b0, path*(P279), ?cls))
+    let q2: Query = parse_query(
+        "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\nSELECT ?item ?cls WHERE { ?item wdt:P31/wdt:P279* ?cls }"
+    )?
+    assert q2.to_sse() == "(project (?item ?cls) (join (bgp (triple ?item <http://www.wikidata.org/prop/direct/P31> _:b0)) (path _:b0 (path* <http://www.wikidata.org/prop/direct/P279>) ?cls)))"
+
+    // Alternative, +, ?, negated direct, negated inverse, mixed negated
+    let q3: Query = parse_query(
+        "PREFIX ex: <http://ex.org/>\nSELECT ?s ?o WHERE {\n  ?s (ex:a | ex:b)+ ?m1 .\n  ?m1 ex:c? ?m2 .\n  ?m2 !(ex:x | ex:y) ?m3 .\n  ?m3 !^ex:z ?m4 .\n  ?m4 !(a | ^ex:w) ?o .\n}"
+    )?
+    let rt: Query = parse_query(q3.to_sparql())?
+    assert rt == q3
+}

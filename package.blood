@@ -1,0 +1,8 @@
+/// Pure Blood W3C SPARQL 1.1 Query & Update parser, algebra builder, and canonical formatter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "sparql_parser"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

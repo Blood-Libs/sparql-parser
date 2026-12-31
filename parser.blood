@@ -1,0 +1,1777 @@
+/// W3C SPARQL 1.1 Query & Update recursive-descent parser and algebra builder.
+namespace sparql_parser
+
+/// Configurable SPARQL 1.1 parser supporting pre-populated `BASE`, `PREFIX` bindings,
+/// and custom aggregate function IRIs.
+pub struct SparqlParser {
+    priv base_iri: Option<str>,
+    priv prefix_names: Vec<str>,
+    priv prefix_iris: Vec<str>,
+    priv custom_aggregates: Vec<str>,
+}
+
+/// Construct a default `SparqlParser` with no preset base IRI or prefixes.
+pub fn SparqlParser.new() -> SparqlParser {
+    SparqlParser {
+        base_iri: .None,
+        prefix_names: [],
+        prefix_iris: [],
+        custom_aggregates: [],
+    }
+}
+
+/// Configure a base IRI used to resolve relative IRIs during parsing.
+pub fn SparqlParser.with_base_iri(move sp: SparqlParser, base_iri: str) -> SparqlParser fails { SparqlError } {
+    if !is_valid_iri(base_iri) {
+        fail .InvalidIri { at: 0u64, detail: "invalid base IRI" }
+    }
+    let out: SparqlParser = sp
+    out.base_iri = .Some(base_iri.clone())
+    out
+}
+
+/// Register a default IRI prefix used during parsing.
+pub fn SparqlParser.with_prefix(move sp: SparqlParser, prefix_name: str, prefix_iri: str) -> SparqlParser fails { SparqlError } {
+    if !is_valid_iri(prefix_iri) {
+        fail .InvalidIri { at: 0u64, detail: "invalid prefix IRI" }
+    }
+    let out: SparqlParser = sp
+    out.prefix_names.push(prefix_name.clone())
+    out.prefix_iris.push(prefix_iri.clone())
+    out
+}
+
+/// Register a custom IRI to be parsed as an aggregate function instead of a scalar function.
+pub fn SparqlParser.with_custom_aggregate(move sp: SparqlParser, iri: str) -> SparqlParser fails { SparqlError } {
+    if !is_valid_iri(iri) {
+        fail .InvalidIri { at: 0u64, detail: "invalid custom aggregate IRI" }
+    }
+    let out: SparqlParser = sp
+    out.custom_aggregates.push(iri.clone())
+    out
+}
+
+priv fn sp_make_parser(sp: SparqlParser, src: [u8]) -> Parser fails { SparqlError } {
+    let pt: PrefixTable = prefix_table_new()
+    let n: u64 = sp.prefix_names.len()
+    let i: u64 = 0u64
+    while i < n {
+        prefix_table_insert(mut pt, sp.prefix_names[i].clone(), sp.prefix_iris[i].clone())
+        i += 1u64
+    }
+    let base: Option<str> = if sp.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    parser_new(src, move base, move pt, sp.custom_aggregates.clone())?
+}
+
+/// Parse a SPARQL 1.1 Query using this parser's configuration.
+pub fn SparqlParser.parse_query(sp: SparqlParser, input: str) -> Query fails { SparqlError } {
+    let src: [u8] = input
+    let p: Parser = sp_make_parser(sp, src)?
+    p_parse_query_unit(mut p, src)?
+}
+
+/// Parse a SPARQL 1.1 Update using this parser's configuration.
+pub fn SparqlParser.parse_update(sp: SparqlParser, input: str) -> Update fails { SparqlError } {
+    let src: [u8] = input
+    let p: Parser = sp_make_parser(sp, src)?
+    p_parse_update_unit(mut p, src)?
+}
+
+/// Parse a W3C SPARQL 1.1 Query (`SELECT`, `CONSTRUCT`, `DESCRIBE`, `ASK`) from `input`.
+pub fn parse_query(input: str) -> Query fails { SparqlError } {
+    let src: [u8] = input
+    let p: Parser = parser_new(src, .None, prefix_table_new(), [])?
+    p_parse_query_unit(mut p, src)?
+}
+
+/// Parse a W3C SPARQL 1.1 Query with an explicit base IRI for resolving relative IRIs.
+pub fn parse_query_with_base(input: str, base_iri: str) -> Query fails { SparqlError } {
+    if !is_valid_iri(base_iri) {
+        fail .InvalidIri { at: 0u64, detail: "invalid base IRI" }
+    }
+    let src: [u8] = input
+    let p: Parser = parser_new(src, .Some(base_iri.clone()), prefix_table_new(), [])?
+    p_parse_query_unit(mut p, src)?
+}
+
+/// Parse a W3C SPARQL 1.1 Update request from `input`.
+pub fn parse_update(input: str) -> Update fails { SparqlError } {
+    let src: [u8] = input
+    let p: Parser = parser_new(src, .None, prefix_table_new(), [])?
+    p_parse_update_unit(mut p, src)?
+}
+
+/// Parse a W3C SPARQL 1.1 Update request with an explicit base IRI for resolving relative IRIs.
+pub fn parse_update_with_base(input: str, base_iri: str) -> Update fails { SparqlError } {
+    if !is_valid_iri(base_iri) {
+        fail .InvalidIri { at: 0u64, detail: "invalid base IRI" }
+    }
+    let src: [u8] = input
+    let p: Parser = parser_new(src, .Some(base_iri.clone()), prefix_table_new(), [])?
+    p_parse_update_unit(mut p, src)?
+}
+
+// --- Prologue & Query Unit ---
+
+priv fn p_parse_prologue(mut p: Parser, src: [u8]) fails { SparqlError } {
+    while true {
+        if p_at_kw(p, .Base) {
+            p_advance(mut p, src)?
+            let iri: str = p_parse_iriref(mut p, src)?
+            p.base_iri = .Some(move iri)
+        } else if p_at_kw(p, .Prefix) {
+            p_advance(mut p, src)?
+            if p.lex.tok_kind != .PNameNs {
+                if p.lex.tok_kind == .Eof {
+                    fail .UnexpectedEof { at: p.lex.tok_pos, expected: "prefix label 'pfx:'" }
+                }
+                fail .UnexpectedToken { at: p.lex.tok_pos, expected: "prefix label 'pfx:'" }
+            }
+            let at: u64 = p.lex.tok_pos
+            let pfx: str = std.text.from_utf8_slice(src[p.lex.tok_start..p.lex.tok_end]) catch {
+                std.Malformed { .. } => fail .InvalidUtf8 { at },
+            }
+            p_advance(mut p, src)?
+            let iri: str = p_parse_iriref(mut p, src)?
+            prefix_table_insert(mut p.prefixes, move pfx, move iri)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn p_parse_query_unit(mut p: Parser, src: [u8]) -> Query fails { SparqlError } {
+    p_parse_prologue(mut p, src)?
+    let q: Query = if p_at_kw(p, .Select) {
+        p_parse_select_query(mut p, src)?
+    } else if p_at_kw(p, .Construct) {
+        p_parse_construct_query(mut p, src)?
+    } else if p_at_kw(p, .Describe) {
+        p_parse_describe_query(mut p, src)?
+    } else if p_at_kw(p, .Ask) {
+        p_parse_ask_query(mut p, src)?
+    } else if p.lex.tok_kind == .Eof {
+        fail .UnexpectedEof { at: p.lex.tok_pos, expected: "SELECT, CONSTRUCT, DESCRIBE, or ASK" }
+    } else {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "SELECT, CONSTRUCT, DESCRIBE, or ASK" }
+    }
+    if p.lex.tok_kind != .Eof {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "end of query" }
+    }
+    q
+}
+
+// --- Selection / Solution Modifier internal structs ---
+
+@derive(Copy, Eq)
+priv enum SelectionOption {
+    Default,
+    Distinct,
+    Reduced,
+}
+
+priv enum SelectionMember {
+    Variable(Variable),
+    Expression { expr: Expression, variable: Variable, at: u64 },
+}
+
+priv enum SelectionVariables {
+    Star,
+    Explicit(Vec<SelectionMember>),
+}
+
+priv struct Selection {
+    option: SelectionOption,
+    variables: SelectionVariables,
+    at: u64,
+}
+
+priv struct GroupBind {
+    expr: Expression,
+    variable: Variable,
+}
+
+priv struct GroupResult {
+    variables: Vec<Variable>,
+    binds: Vec<GroupBind>,
+}
+
+@derive(Copy)
+priv struct LimitOffset {
+    start: u64,
+    length: Option<u64>,
+}
+
+priv fn p_parse_select_clause(mut p: Parser, src: [u8]) -> Selection fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    p_expect_kw(mut p, src, .Select, "SELECT")?
+    p.aggregates.push([])
+
+    let option: SelectionOption = if p_at_kw(p, .Distinct) {
+        p_advance(mut p, src)?
+        .Distinct
+    } else if p_at_kw(p, .Reduced) {
+        p_advance(mut p, src)?
+        .Reduced
+    } else {
+        .Default
+    }
+
+    if p.lex.tok_kind == .Star {
+        p_advance(mut p, src)?
+        return Selection { option, variables: .Star, at }
+    }
+
+    let members: Vec<SelectionMember> = Vec.with_capacity(6u64)
+    let saved_agg: bool = p.allow_aggregates
+    p.allow_aggregates = true
+    while p.lex.tok_kind == .Var || p.lex.tok_kind == .LParen {
+        if p.lex.tok_kind == .Var {
+            let v: Variable = p_parse_var(mut p, src)?
+            members.push(.Variable(v))
+        } else {
+            let item_at: u64 = p.lex.tok_pos
+            p_advance(mut p, src)?
+            let expr: Expression = p_parse_expression(mut p, src)?
+            p_expect_kw(mut p, src, .As, "AS")?
+            let v: Variable = p_parse_var(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            members.push(.Expression { expr, variable: v, at: item_at })
+        }
+    }
+    p.allow_aggregates = saved_agg
+    if members.is_empty() {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "'*', variable, or '(expr AS ?var)'" }
+    }
+    Selection { option, variables: .Explicit(members), at }
+}
+
+priv fn p_parse_dataset_clauses(mut p: Parser, src: [u8]) -> Option<QueryDataset> fails { SparqlError } {
+    if !p_at_kw(p, .From) {
+        return .None
+    }
+    let default_graphs: Vec<NamedNode> = []
+    let named_graphs: Vec<NamedNode> = []
+    while p_at_kw(p, .From) {
+        p_advance(mut p, src)?
+        if p_at_kw(p, .Named) {
+            p_advance(mut p, src)?
+            named_graphs.push(p_parse_iri(mut p, src)?)
+        } else {
+            default_graphs.push(p_parse_iri(mut p, src)?)
+        }
+    }
+    .Some(QueryDataset { default_graphs, named_graphs: .Some(named_graphs) })
+}
+
+priv fn p_parse_where_clause(mut p: Parser, src: [u8]) -> GraphPattern fails { SparqlError } {
+    if p_at_kw(p, .Where) {
+        p_advance(mut p, src)?
+    }
+    let saved_agg: bool = p.allow_aggregates
+    p.allow_aggregates = false
+    let gp: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+    p.allow_aggregates = saved_agg
+    gp
+}
+
+priv fn p_parse_group_clause(mut p: Parser, src: [u8]) -> Option<GroupResult> fails { SparqlError } {
+    if !p_at_kw(p, .Group) {
+        return .None
+    }
+    p_advance(mut p, src)?
+    p_expect_kw(mut p, src, .By, "BY")?
+    let variables: Vec<Variable> = Vec.with_capacity(4u64)
+    let binds: Vec<GroupBind> = []
+    let saved_agg: bool = p.allow_aggregates
+    p.allow_aggregates = false
+    while true {
+        if p.lex.tok_kind == .Var {
+            variables.push(p_parse_var(mut p, src)?)
+        } else if p.lex.tok_kind == .LParen {
+            p_advance(mut p, src)?
+            let expr: Expression = p_parse_expression(mut p, src)?
+            let alias: Option<Variable> = if p_at_kw(p, .As) {
+                p_advance(mut p, src)?
+                .Some(p_parse_var(mut p, src)?)
+            } else {
+                .None
+            }
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            match expr {
+                .Variable(v) => {
+                    if alias is .Some(av) {
+                        binds.push(GroupBind { expr: .Variable(v), variable: av.clone() })
+                        variables.push(move av)
+                    } else {
+                        variables.push(move v)
+                    }
+                },
+                other => {
+                    let v: Variable = match move alias {
+                        .Some(av) => av,
+                        .None => p_fresh_synth_var(mut p),
+                    }
+                    binds.push(GroupBind { expr: other, variable: v.clone() })
+                    variables.push(move v)
+                },
+            }
+        } else if p_at_iri(p) {
+            let expr: Expression = p_parse_function_call(mut p, src)?
+            let v: Variable = p_fresh_synth_var(mut p)
+            binds.push(GroupBind { expr, variable: v.clone() })
+            variables.push(move v)
+        } else if p.lex.tok_kind == .Word && is_group_builtin_start(p.lex.tok_kw) {
+            let expr: Expression = p_parse_builtin_call(mut p, src)?
+            let v: Variable = p_fresh_synth_var(mut p)
+            binds.push(GroupBind { expr, variable: v.clone() })
+            variables.push(move v)
+        } else {
+            break
+        }
+    }
+    p.allow_aggregates = saved_agg
+    if variables.is_empty() {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "GROUP BY condition" }
+    }
+    .Some(GroupResult { variables, binds })
+}
+
+priv fn is_group_builtin_start(kw: Keyword) -> bool {
+    match kw {
+        .Having | .Order | .Limit | .Offset | .Values | .Where | .From | .None => false,
+        .KwA | .KwTrue | .KwFalse | .Select | .Construct | .Describe | .Ask => false,
+        .Optional | .Union | .Minus | .Graph | .Service | .Filter | .Bind | .As => false,
+        .Asc | .Desc | .Distinct | .Reduced | .Base | .Prefix | .Group | .By => false,
+        _ => true,
+    }
+}
+
+priv fn p_parse_having_clause(mut p: Parser, src: [u8]) -> Option<Expression> fails { SparqlError } {
+    if !p_at_kw(p, .Having) {
+        return .None
+    }
+    p_advance(mut p, src)?
+    let saved_agg: bool = p.allow_aggregates
+    p.allow_aggregates = true
+    let acc: Expression = p_parse_constraint(mut p, src)?
+    while p.lex.tok_kind == .LParen || p_at_iri(p) || (p.lex.tok_kind == .Word && is_group_builtin_start(p.lex.tok_kw)) {
+        let next: Expression = p_parse_constraint(mut p, src)?
+        acc = .And { left: Box.new(move acc), right: Box.new(move next) }
+    }
+    p.allow_aggregates = saved_agg
+    .Some(move acc)
+}
+
+priv fn p_parse_order_clause(mut p: Parser, src: [u8]) -> Option<Vec<OrderExpression>> fails { SparqlError } {
+    if !p_at_kw(p, .Order) {
+        return .None
+    }
+    p_advance(mut p, src)?
+    p_expect_kw(mut p, src, .By, "BY")?
+    let saved_agg: bool = p.allow_aggregates
+    p.allow_aggregates = true
+    let items: Vec<OrderExpression> = Vec.with_capacity(4u64)
+    while true {
+        if p_at_kw(p, .Asc) {
+            p_advance(mut p, src)?
+            let e: Expression = p_parse_bracketted_expression(mut p, src)?
+            items.push(.Asc(move e))
+        } else if p_at_kw(p, .Desc) {
+            p_advance(mut p, src)?
+            let e: Expression = p_parse_bracketted_expression(mut p, src)?
+            items.push(.Desc(move e))
+        } else if p.lex.tok_kind == .Var {
+            let v: Variable = p_parse_var(mut p, src)?
+            items.push(.Asc(.Variable(v)))
+        } else if p.lex.tok_kind == .LParen || p_at_iri(p) || (p.lex.tok_kind == .Word && is_group_builtin_start(p.lex.tok_kw)) {
+            let e: Expression = p_parse_constraint(mut p, src)?
+            items.push(.Asc(move e))
+        } else {
+            break
+        }
+    }
+    p.allow_aggregates = saved_agg
+    if items.is_empty() {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "ORDER BY condition" }
+    }
+    .Some(move items)
+}
+
+priv fn p_parse_limit_offset_clauses(mut p: Parser, src: [u8]) -> Option<LimitOffset> fails { SparqlError } {
+    if p_at_kw(p, .Limit) {
+        p_advance(mut p, src)?
+        let lim: u64 = p_parse_u64_integer(mut p, src)?
+        let off: u64 = if p_at_kw(p, .Offset) {
+            p_advance(mut p, src)?
+            p_parse_u64_integer(mut p, src)?
+        } else {
+            0u64
+        }
+        return .Some(LimitOffset { start: off, length: .Some(lim) })
+    }
+    if p_at_kw(p, .Offset) {
+        p_advance(mut p, src)?
+        let off: u64 = p_parse_u64_integer(mut p, src)?
+        let lim: Option<u64> = if p_at_kw(p, .Limit) {
+            p_advance(mut p, src)?
+            .Some(p_parse_u64_integer(mut p, src)?)
+        } else {
+            .None
+        }
+        return .Some(LimitOffset { start: off, length: lim })
+    }
+    .None
+}
+
+priv fn p_parse_values_clause(mut p: Parser, src: [u8]) -> Option<GraphPattern> fails { SparqlError } {
+    if !p_at_kw(p, .Values) {
+        return .None
+    }
+    p_advance(mut p, src)?
+    .Some(p_parse_data_block(mut p, src)?)
+}
+
+priv fn p_parse_data_block_value(mut p: Parser, src: [u8]) -> Option<GroundTerm> fails { SparqlError } {
+    if p_at_kw(p, .Undef) {
+        p_advance(mut p, src)?
+        return .None
+    }
+    if p_at_iri(p) {
+        return .Some(.NamedNode(p_parse_iri(mut p, src)?))
+    }
+    if p_at_string(p) {
+        return .Some(.Literal(p_parse_rdf_literal(mut p, src)?))
+    }
+    if p.lex.tok_kind == .Integer || p.lex.tok_kind == .Decimal || p.lex.tok_kind == .Double
+        || p.lex.tok_kind == .Plus || p.lex.tok_kind == .Minus
+    {
+        return .Some(.Literal(p_parse_signed_numeric_literal(mut p, src)?))
+    }
+    if p_at_kw(p, .KwTrue) {
+        p_advance(mut p, src)?
+        return .Some(.Literal(Literal.typed("true", nn_xsd_boolean())))
+    }
+    if p_at_kw(p, .KwFalse) {
+        p_advance(mut p, src)?
+        return .Some(.Literal(Literal.typed("false", nn_xsd_boolean())))
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "VALUES term or UNDEF" }
+}
+
+priv fn p_parse_data_block(mut p: Parser, src: [u8]) -> GraphPattern fails { SparqlError } {
+    if p.lex.tok_kind == .Var {
+        let v: Variable = p_parse_var(mut p, src)?
+        p_expect_kind(mut p, src, .LBrace, "'{'")?
+        let bindings: Vec<Vec<Option<GroundTerm>>> = Vec.with_capacity(8u64)
+        while p.lex.tok_kind != .RBrace && p.lex.tok_kind != .Eof {
+            let val: Option<GroundTerm> = p_parse_data_block_value(mut p, src)?
+            bindings.push([val])
+        }
+        p_expect_kind(mut p, src, .RBrace, "'}'")?
+        return .Values { variables: [v], bindings }
+    }
+    let at: u64 = p.lex.tok_pos
+    p_expect_kind(mut p, src, .LParen, "'(' or variable in VALUES")?
+    let variables: Vec<Variable> = Vec.with_capacity(4u64)
+    while p.lex.tok_kind == .Var {
+        let v: Variable = p_parse_var(mut p, src)?
+        for prev in variables {
+            if prev.name == v.name {
+                fail .SemanticError { at, message: "duplicate variable in VALUES clause" }
+            }
+        }
+        variables.push(move v)
+    }
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    p_expect_kind(mut p, src, .LBrace, "'{'")?
+    let bindings: Vec<Vec<Option<GroundTerm>>> = Vec.with_capacity(8u64)
+    while p.lex.tok_kind == .LParen {
+        let row_at: u64 = p.lex.tok_pos
+        p_advance(mut p, src)?
+        let row: Vec<Option<GroundTerm>> = Vec.with_capacity(variables.len())
+        while p.lex.tok_kind != .RParen && p.lex.tok_kind != .Eof {
+            row.push(p_parse_data_block_value(mut p, src)?)
+        }
+        p_expect_kind(mut p, src, .RParen, "')'")?
+        if row.len() != variables.len() {
+            fail .SemanticError { at: row_at, message: "VALUES row arity does not match variable count" }
+        }
+        bindings.push(move row)
+    }
+    p_expect_kind(mut p, src, .RBrace, "'}'")?
+    .Values { variables, bindings }
+}
+
+priv fn p_build_select(
+    mut p: Parser,
+    move select: Selection,
+    move where_pat: GraphPattern,
+    move group_opt: Option<GroupResult>,
+    move having_opt: Option<Expression>,
+    move order_opt: Option<Vec<OrderExpression>>,
+    move slice_opt: Option<LimitOffset>,
+    move values_opt: Option<GraphPattern>,
+) -> GraphPattern fails { SparqlError } {
+    let g: GraphPattern = where_pat
+    let with_aggregate: bool = false
+
+    let aggs: Vec<AggregateBinding> = p.aggregates.pop() catch {
+        NotFound => [],
+    }
+    let eff_group: Option<GroupResult> = if group_opt is .None && !aggs.is_empty() {
+        .Some(GroupResult { variables: [], binds: [] })
+    } else {
+        group_opt
+    }
+
+    if eff_group is .Some(gr) {
+        for bind in move gr.binds {
+            g = .Extend {
+                inner: Box.new(move g),
+                variable: bind.variable,
+                expression: bind.expr,
+            }
+        }
+        g = .Group {
+            inner: Box.new(move g),
+            variables: gr.variables,
+            aggregates: aggs,
+        }
+        with_aggregate = true
+    }
+
+    if having_opt is .Some(hexpr) {
+        g = .Filter { expr: hexpr, inner: Box.new(move g) }
+    }
+
+    if values_opt is .Some(vpat) {
+        g = new_join(move g, move vpat)
+    }
+
+    let pv: Vec<Variable> = Vec.with_capacity(8u64)
+    match select.variables {
+        .Explicit(sel_items) => {
+            let visible: Vec<Variable> = g.in_scope_variables()
+            for item in move sel_items {
+                let v: Variable = match item {
+                    .Variable(var) => {
+                        if with_aggregate {
+                            let found: bool = for vis in visible {
+                                if vis.name == var.name { break true }
+                            } else {
+                                false
+                            }
+                            if !found {
+                                fail .SemanticError { at: select.at, message: "SELECT variable is unbound in aggregate query" }
+                            }
+                        }
+                        var
+                    },
+                    .Expression { expr, variable, at } => {
+                        for vis in visible {
+                            if vis.name == variable.name {
+                                fail .SemanticError { at, message: "SELECT expression overrides an already-in-scope variable" }
+                            }
+                        }
+                        if with_aggregate && !expr_vars_are_bound(expr, visible) {
+                            fail .SemanticError { at, message: "SELECT expression uses unbound variable in aggregate query" }
+                        }
+                        g = .Extend {
+                            inner: Box.new(move g),
+                            variable: variable.clone(),
+                            expression: expr,
+                        }
+                        variable
+                    },
+                }
+                for existing in pv {
+                    if existing.name == v.name {
+                        fail .SemanticError { at: select.at, message: "duplicate variable in SELECT clause" }
+                    }
+                }
+                pv.push(move v)
+            }
+        },
+        .Star => {
+            if with_aggregate {
+                fail .SemanticError { at: select.at, message: "SELECT * is not allowed with GROUP BY or aggregates" }
+            }
+            collect_in_scope_variables(g, mut pv)
+            sort_variables(mut pv)
+        },
+    }
+
+    if order_opt is .Some(order_exprs) {
+        g = .OrderBy { inner: Box.new(move g), expression: order_exprs }
+    }
+
+    g = .Project { inner: Box.new(move g), variables: pv }
+
+    match select.option {
+        .Distinct => g = .Distinct { inner: Box.new(move g) },
+        .Reduced => g = .Reduced { inner: Box.new(move g) },
+        .Default => (),
+    }
+
+    if slice_opt is .Some(sl) {
+        g = .Slice { inner: Box.new(move g), start: sl.start, length: sl.length }
+    }
+
+    g
+}
+
+priv fn p_parse_select_query(mut p: Parser, src: [u8]) -> Query fails { SparqlError } {
+    let sel: Selection = p_parse_select_clause(mut p, src)?
+    let dataset: Option<QueryDataset> = p_parse_dataset_clauses(mut p, src)?
+    let where_pat: GraphPattern = p_parse_where_clause(mut p, src)?
+    let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+    let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+    let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+    let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+    let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+    let pattern: GraphPattern = p_build_select(
+        mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+    )?
+    let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    .Select { dataset, pattern, base_iri }
+}
+
+priv fn p_parse_sub_select(mut p: Parser, src: [u8]) -> GraphPattern fails { SparqlError } {
+    let sel: Selection = p_parse_select_clause(mut p, src)?
+    let where_pat: GraphPattern = p_parse_where_clause(mut p, src)?
+    let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+    let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+    let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+    let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+    let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+    p_build_select(
+        mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+    )?
+}
+
+priv fn p_parse_construct_query(mut p: Parser, src: [u8]) -> Query fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    p_expect_kw(mut p, src, .Construct, "CONSTRUCT")?
+    p.aggregates.push([])
+
+    if p.lex.tok_kind == .LBrace {
+        let template: Vec<TriplePattern> = p_parse_construct_template(mut p, src)?
+        p_clear_current_bnodes(mut p)
+        let dataset: Option<QueryDataset> = p_parse_dataset_clauses(mut p, src)?
+        let where_pat: GraphPattern = p_parse_where_clause(mut p, src)?
+        let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+        let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+        let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+        let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+        let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+        let sel: Selection = Selection { option: .Default, variables: .Star, at }
+        let pattern: GraphPattern = p_build_select(
+            mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+        )?
+        let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+        return .Construct { template, dataset, pattern, base_iri }
+    }
+
+    let dataset: Option<QueryDataset> = p_parse_dataset_clauses(mut p, src)?
+    p_expect_kw(mut p, src, .Where, "WHERE")?
+    p_expect_kind(mut p, src, .LBrace, "'{'")?
+    let template: Vec<TriplePattern> = if p.lex.tok_kind == .RBrace {
+        []
+    } else {
+        p_parse_triples_template(mut p, src)?
+    }
+    p_expect_kind(mut p, src, .RBrace, "'}'")?
+    let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+    let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+    let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+    let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+    let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+    let where_pat: GraphPattern = .Bgp { patterns: template.clone() }
+    let sel: Selection = Selection { option: .Default, variables: .Star, at }
+    let pattern: GraphPattern = p_build_select(
+        mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+    )?
+    let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    .Construct { template, dataset, pattern, base_iri }
+}
+
+priv fn p_parse_describe_query(mut p: Parser, src: [u8]) -> Query fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    p_expect_kw(mut p, src, .Describe, "DESCRIBE")?
+    p.aggregates.push([])
+
+    let sel_vars: SelectionVariables = if p.lex.tok_kind == .Star {
+        p_advance(mut p, src)?
+        .Star
+    } else {
+        let members: Vec<SelectionMember> = Vec.with_capacity(4u64)
+        while p.lex.tok_kind == .Var || p_at_iri(p) {
+            let item_at: u64 = p.lex.tok_pos
+            if p.lex.tok_kind == .Var {
+                members.push(.Variable(p_parse_var(mut p, src)?))
+            } else {
+                let iri: NamedNode = p_parse_iri(mut p, src)?
+                let v: Variable = p_fresh_synth_var(mut p)
+                members.push(.Expression { expr: .NamedNode(iri), variable: v, at: item_at })
+            }
+        }
+        if members.is_empty() {
+            fail .UnexpectedToken { at: p.lex.tok_pos, expected: "'*', variable, or IRI after DESCRIBE" }
+        }
+        .Explicit(members)
+    }
+
+    let dataset: Option<QueryDataset> = p_parse_dataset_clauses(mut p, src)?
+    let where_pat: GraphPattern = if p_at_kw(p, .Where) || p.lex.tok_kind == .LBrace {
+        p_parse_where_clause(mut p, src)?
+    } else {
+        GraphPattern.empty()
+    }
+    let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+    let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+    let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+    let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+    let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+    let sel: Selection = Selection { option: .Default, variables: sel_vars, at }
+    let pattern: GraphPattern = p_build_select(
+        mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+    )?
+    let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    .Describe { dataset, pattern, base_iri }
+}
+
+priv fn p_parse_ask_query(mut p: Parser, src: [u8]) -> Query fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    p_expect_kw(mut p, src, .Ask, "ASK")?
+    p.aggregates.push([])
+
+    let dataset: Option<QueryDataset> = p_parse_dataset_clauses(mut p, src)?
+    let where_pat: GraphPattern = p_parse_where_clause(mut p, src)?
+    let group_opt: Option<GroupResult> = p_parse_group_clause(mut p, src)?
+    let having_opt: Option<Expression> = p_parse_having_clause(mut p, src)?
+    let order_opt: Option<Vec<OrderExpression>> = p_parse_order_clause(mut p, src)?
+    let slice_opt: Option<LimitOffset> = p_parse_limit_offset_clauses(mut p, src)?
+    let values_opt: Option<GraphPattern> = p_parse_values_clause(mut p, src)?
+    let sel: Selection = Selection { option: .Default, variables: .Star, at }
+    let pattern: GraphPattern = p_build_select(
+        mut p, move sel, move where_pat, move group_opt, move having_opt, move order_opt, move slice_opt, move values_opt
+    )?
+    let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    .Ask { dataset, pattern, base_iri }
+}
+
+// --- GroupGraphPattern ---
+
+priv fn p_parse_group_graph_pattern(mut p: Parser, src: [u8]) -> GraphPattern fails { SparqlError } {
+    let res: (GraphPattern, Option<Expression>) = p_parse_group_graph_pattern_with_filters(mut p, src)?
+    match res.1 {
+        .Some(expr) => .Filter { expr, inner: Box.new(res.0) },
+        .None => res.0,
+    }
+}
+
+priv fn p_parse_group_graph_pattern_with_filters(mut p: Parser, src: [u8]) -> (GraphPattern, Option<Expression>) fails { SparqlError } {
+    p_enter_depth(mut p)?
+    p_expect_kind(mut p, src, .LBrace, "'{'")?
+    p_close_bnode_scope(mut p)
+    let out: (GraphPattern, Option<Expression>) = if p_at_kw(p, .Select) {
+        let sub: GraphPattern = p_parse_sub_select(mut p, src)?
+        (sub, .None)
+    } else {
+        p_parse_group_graph_pattern_sub(mut p, src)?
+    }
+    p_close_bnode_scope(mut p)
+    p_expect_kind(mut p, src, .RBrace, "'}'")?
+    p_leave_depth(mut p)
+    out
+}
+
+priv fn is_gp_not_triples_start(p: Parser) -> bool {
+    if p.lex.tok_kind == .LBrace {
+        return true
+    }
+    if p.lex.tok_kind == .Word {
+        let kw: Keyword = p.lex.tok_kw
+        return kw == .Optional || kw == .Minus || kw == .Graph || kw == .Service
+            || kw == .Filter || kw == .Bind || kw == .Values
+    }
+    false
+}
+
+priv fn p_parse_group_graph_pattern_sub(mut p: Parser, src: [u8]) -> (GraphPattern, Option<Expression>) fails { SparqlError } {
+    let g: GraphPattern = if p.lex.tok_kind != .RBrace && p.lex.tok_kind != .Eof && !is_gp_not_triples_start(p) {
+        let triples: Vec<TripleOrPath> = p_parse_triples_block(mut p, src)?
+        build_bgp(move triples)
+    } else {
+        GraphPattern.empty()
+    }
+
+    let filter: Option<Expression> = .None
+
+    while p.lex.tok_kind != .RBrace && p.lex.tok_kind != .Eof {
+        if p_at_kw(p, .Optional) {
+            p_advance(mut p, src)?
+            let opt_res: (GraphPattern, Option<Expression>) = p_parse_group_graph_pattern_with_filters(mut p, src)?
+            g = .LeftJoin {
+                left: Box.new(move g),
+                right: Box.new(opt_res.0),
+                expression: opt_res.1,
+            }
+        } else if p_at_kw(p, .Minus) {
+            p_advance(mut p, src)?
+            let right: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            g = .Minus { left: Box.new(move g), right: Box.new(move right) }
+        } else if p_at_kw(p, .Graph) {
+            p_advance(mut p, src)?
+            let name: NamedNodePattern = p_parse_var_or_iri(mut p, src)?
+            let inner: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            g = new_join(move g, .Graph { name, inner: Box.new(move inner) })
+        } else if p_at_kw(p, .Service) {
+            p_advance(mut p, src)?
+            let silent: bool = false
+            if p_at_kw(p, .Silent) {
+                silent = true
+                p_advance(mut p, src)?
+            }
+            let name: NamedNodePattern = p_parse_var_or_iri(mut p, src)?
+            let inner: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            g = new_join(move g, .Service { name, inner: Box.new(move inner), silent })
+        } else if p_at_kw(p, .Filter) {
+            p_advance(mut p, src)?
+            let expr: Expression = p_parse_constraint(mut p, src)?
+            filter = match move filter {
+                .Some(prev) => .Some(.And { left: Box.new(move prev), right: Box.new(move expr) }),
+                .None => .Some(move expr),
+            }
+        } else if p_at_kw(p, .Bind) {
+            let at: u64 = p.lex.tok_pos
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let expr: Expression = p_parse_expression(mut p, src)?
+            p_expect_kw(mut p, src, .As, "AS")?
+            let variable: Variable = p_parse_var(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            if pattern_has_in_scope_var(g, variable.name) {
+                fail .SemanticError { at, message: "BIND cannot override an already-in-scope variable" }
+            }
+            g = .Extend { inner: Box.new(move g), variable, expression: expr }
+        } else if p_at_kw(p, .Values) {
+            p_advance(mut p, src)?
+            let vpat: GraphPattern = p_parse_data_block(mut p, src)?
+            g = new_join(move g, move vpat)
+        } else if p.lex.tok_kind == .LBrace {
+            let union_acc: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            while p_at_kw(p, .Union) {
+                p_advance(mut p, src)?
+                let rhs: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+                union_acc = .Union { left: Box.new(move union_acc), right: Box.new(move rhs) }
+            }
+            g = new_join(move g, move union_acc)
+        } else {
+            fail .UnexpectedToken { at: p.lex.tok_pos, expected: "graph pattern or '}'" }
+        }
+
+        if p.lex.tok_kind == .Dot {
+            p_advance(mut p, src)?
+        }
+        if p.lex.tok_kind != .RBrace && p.lex.tok_kind != .Eof && !is_gp_not_triples_start(p) {
+            let triples: Vec<TripleOrPath> = p_parse_triples_block(mut p, src)?
+            g = new_join(move g, build_bgp(move triples))
+        }
+    }
+
+    (g, filter)
+}
+
+// --- TriplesBlock (with property paths) ---
+
+priv fn p_parse_triples_block(mut p: Parser, src: [u8]) -> Vec<TripleOrPath> fails { SparqlError } {
+    let out: Vec<TripleOrPath> = Vec.with_capacity(8u64)
+    p_parse_triples_same_subject_path(mut p, src, mut out)?
+    while p.lex.tok_kind == .Dot {
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBrace || p.lex.tok_kind == .Eof || is_gp_not_triples_start(p) {
+            break
+        }
+        p_parse_triples_same_subject_path(mut p, src, mut out)?
+    }
+    out
+}
+
+priv fn is_verb_path_start(p: Parser) -> bool {
+    let k: TokenKind = p.lex.tok_kind
+    k == .Var || p_at_iri(p) || p_at_kw(p, .KwA) || k == .Caret || k == .Bang || k == .LParen
+}
+
+priv fn is_verb_start(p: Parser) -> bool {
+    p.lex.tok_kind == .Var || p_at_iri(p) || p_at_kw(p, .KwA)
+}
+
+priv fn p_parse_triples_same_subject_path(mut p: Parser, src: [u8], mut out: Vec<TripleOrPath>) fails { SparqlError } {
+    if p.lex.tok_kind == .LBracket {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBracket {
+            p_advance(mut p, src)?
+            let subj: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+            let po: PropPathListResult = p_parse_property_list_path_not_empty(mut p, src)?
+            for sub in move po.patterns { out.push(move sub) }
+            for prop in move po.props {
+                for obj in move prop.objects {
+                    add_path_pattern(mut p, subj.clone(), prop.verb.clone(), move obj, mut out)
+                }
+            }
+            return
+        }
+        p.lex.restore(saved)
+        let snode: FocusedPathTriples = p_parse_blank_node_property_list_path(mut p, src)?
+        let po: PropPathListResult = if is_verb_path_start(p) {
+            p_parse_property_list_path_not_empty(mut p, src)?
+        } else {
+            PropPathListResult { props: [], patterns: [] }
+        }
+        for sub in move snode.patterns { out.push(move sub) }
+        for sub in move po.patterns { out.push(move sub) }
+        for prop in move po.props {
+            for obj in move prop.objects {
+                add_path_pattern(mut p, snode.focus.clone(), prop.verb.clone(), move obj, mut out)
+            }
+        }
+        return
+    }
+    if p.lex.tok_kind == .LParen {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RParen {
+            p_advance(mut p, src)?
+            let subj: TermPattern = .NamedNode(nn_rdf_nil())
+            let po: PropPathListResult = p_parse_property_list_path_not_empty(mut p, src)?
+            for sub in move po.patterns { out.push(move sub) }
+            for prop in move po.props {
+                for obj in move prop.objects {
+                    add_path_pattern(mut p, subj.clone(), prop.verb.clone(), move obj, mut out)
+                }
+            }
+            return
+        }
+        p.lex.restore(saved)
+        let snode: FocusedPathTriples = p_parse_collection_path(mut p, src)?
+        let po: PropPathListResult = if is_verb_path_start(p) {
+            p_parse_property_list_path_not_empty(mut p, src)?
+        } else {
+            PropPathListResult { props: [], patterns: [] }
+        }
+        for sub in move snode.patterns { out.push(move sub) }
+        for sub in move po.patterns { out.push(move sub) }
+        for prop in move po.props {
+            for obj in move prop.objects {
+                add_path_pattern(mut p, snode.focus.clone(), prop.verb.clone(), move obj, mut out)
+            }
+        }
+        return
+    }
+
+    let subj: TermPattern = p_parse_var_or_term(mut p, src)?
+    let po: PropPathListResult = p_parse_property_list_path_not_empty(mut p, src)?
+    for sub in move po.patterns { out.push(move sub) }
+    for prop in move po.props {
+        for obj in move prop.objects {
+            add_path_pattern(mut p, subj.clone(), prop.verb.clone(), move obj, mut out)
+        }
+    }
+}
+
+priv fn p_parse_property_list_path_not_empty(mut p: Parser, src: [u8]) -> PropPathListResult fails { SparqlError } {
+    let props: Vec<PropPathObjects> = Vec.with_capacity(4u64)
+    let patterns: Vec<TripleOrPath> = []
+
+    let verb: VerbOrPath = p_parse_verb_or_path(mut p, src)?
+    let objs: Vec<TermPattern> = p_parse_object_list_path(mut p, src, mut patterns)?
+    props.push(PropPathObjects { verb, objects: objs })
+
+    while p.lex.tok_kind == .Semicolon {
+        p_advance(mut p, src)?
+        while p.lex.tok_kind == .Semicolon {
+            p_advance(mut p, src)?
+        }
+        if !is_verb_path_start(p) {
+            break
+        }
+        let v2: VerbOrPath = p_parse_verb_or_path(mut p, src)?
+        let o2: Vec<TermPattern> = p_parse_object_list_path(mut p, src, mut patterns)?
+        props.push(PropPathObjects { verb: v2, objects: o2 })
+    }
+    PropPathListResult { props, patterns }
+}
+
+priv fn p_parse_verb_or_path(mut p: Parser, src: [u8]) -> VerbOrPath fails { SparqlError } {
+    if p.lex.tok_kind == .Var {
+        return .Variable(p_parse_var(mut p, src)?)
+    }
+    .Path(p_parse_path(mut p, src)?)
+}
+
+priv fn p_parse_object_list_path(mut p: Parser, src: [u8], mut patterns: Vec<TripleOrPath>) -> Vec<TermPattern> fails { SparqlError } {
+    let objs: Vec<TermPattern> = Vec.with_capacity(2u64)
+    let first: FocusedPathTriples = p_parse_graph_node_path(mut p, src)?
+    objs.push(first.focus)
+    for sub in move first.patterns { patterns.push(move sub) }
+    while p.lex.tok_kind == .Comma {
+        p_advance(mut p, src)?
+        let next: FocusedPathTriples = p_parse_graph_node_path(mut p, src)?
+        objs.push(next.focus)
+        for sub in move next.patterns { patterns.push(move sub) }
+    }
+    objs
+}
+
+priv fn p_parse_graph_node_path(mut p: Parser, src: [u8]) -> FocusedPathTriples fails { SparqlError } {
+    if p.lex.tok_kind == .LBracket {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBracket {
+            p_advance(mut p, src)?
+            return FocusedPathTriples { focus: .BlankNode(p_fresh_bnode(mut p)), patterns: [] }
+        }
+        p.lex.restore(saved)
+        return p_parse_blank_node_property_list_path(mut p, src)?
+    }
+    if p.lex.tok_kind == .LParen {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RParen {
+            p_advance(mut p, src)?
+            return FocusedPathTriples { focus: .NamedNode(nn_rdf_nil()), patterns: [] }
+        }
+        p.lex.restore(saved)
+        return p_parse_collection_path(mut p, src)?
+    }
+    let term: TermPattern = p_parse_var_or_term(mut p, src)?
+    FocusedPathTriples { focus: term, patterns: [] }
+}
+
+priv fn p_parse_blank_node_property_list_path(mut p: Parser, src: [u8]) -> FocusedPathTriples fails { SparqlError } {
+    p_enter_depth(mut p)?
+    p_expect_kind(mut p, src, .LBracket, "'['")?
+    let po: PropPathListResult = p_parse_property_list_path_not_empty(mut p, src)?
+    p_expect_kind(mut p, src, .RBracket, "']'")?
+    p_leave_depth(mut p)
+    let bnode: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+    let patterns: Vec<TripleOrPath> = po.patterns
+    for prop in move po.props {
+        for obj in move prop.objects {
+            add_path_pattern(mut p, bnode.clone(), prop.verb.clone(), move obj, mut patterns)
+        }
+    }
+    FocusedPathTriples { focus: bnode, patterns }
+}
+
+priv fn p_parse_collection_path(mut p: Parser, src: [u8]) -> FocusedPathTriples fails { SparqlError } {
+    p_enter_depth(mut p)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let items: Vec<FocusedPathTriples> = Vec.with_capacity(4u64)
+    while p.lex.tok_kind != .RParen && p.lex.tok_kind != .Eof {
+        items.push(p_parse_graph_node_path(mut p, src)?)
+    }
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    p_leave_depth(mut p)
+    if items.is_empty() {
+        return FocusedPathTriples { focus: .NamedNode(nn_rdf_nil()), patterns: [] }
+    }
+    let patterns: Vec<TripleOrPath> = Vec.with_capacity(items.len() * 2u64)
+    let cur: TermPattern = .NamedNode(nn_rdf_nil())
+    let idx: u64 = items.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let bnode: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+        patterns.push(.Triple(TriplePattern.new(bnode.clone(), .NamedNode(nn_rdf_first()), items[idx].focus.clone())))
+        patterns.push(.Triple(TriplePattern.new(bnode.clone(), .NamedNode(nn_rdf_rest()), cur)))
+        cur = bnode
+        for sub in items[idx].patterns {
+            patterns.push(sub.clone())
+        }
+    }
+    FocusedPathTriples { focus: cur, patterns }
+}
+
+// --- TriplesTemplate (CONSTRUCT / INSERT / DELETE templates — no property paths) ---
+
+priv fn p_parse_construct_template(mut p: Parser, src: [u8]) -> Vec<TriplePattern> fails { SparqlError } {
+    p_expect_kind(mut p, src, .LBrace, "'{'")?
+    let out: Vec<TriplePattern> = if p.lex.tok_kind == .RBrace {
+        []
+    } else {
+        p_parse_triples_template(mut p, src)?
+    }
+    p_expect_kind(mut p, src, .RBrace, "'}'")?
+    out
+}
+
+priv fn p_parse_triples_template(mut p: Parser, src: [u8]) -> Vec<TriplePattern> fails { SparqlError } {
+    let out: Vec<TriplePattern> = Vec.with_capacity(8u64)
+    p_parse_triples_same_subject(mut p, src, mut out)?
+    while p.lex.tok_kind == .Dot {
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBrace || p.lex.tok_kind == .Eof || p_at_kw(p, .Graph) {
+            break
+        }
+        p_parse_triples_same_subject(mut p, src, mut out)?
+    }
+    out
+}
+
+priv fn p_parse_triples_same_subject(mut p: Parser, src: [u8], mut out: Vec<TriplePattern>) fails { SparqlError } {
+    if p.lex.tok_kind == .LBracket {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBracket {
+            p_advance(mut p, src)?
+            let subj: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+            let po: PropListResult = p_parse_property_list_not_empty(mut p, src)?
+            for sub in move po.patterns { out.push(move sub) }
+            for prop in move po.props {
+                for obj in move prop.objects {
+                    out.push(TriplePattern.new(subj.clone(), prop.verb.clone(), move obj))
+                }
+            }
+            return
+        }
+        p.lex.restore(saved)
+        let snode: FocusedTriples = p_parse_blank_node_property_list(mut p, src)?
+        let po: PropListResult = if is_verb_start(p) {
+            p_parse_property_list_not_empty(mut p, src)?
+        } else {
+            PropListResult { props: [], patterns: [] }
+        }
+        for sub in move snode.patterns { out.push(move sub) }
+        for sub in move po.patterns { out.push(move sub) }
+        for prop in move po.props {
+            for obj in move prop.objects {
+                out.push(TriplePattern.new(snode.focus.clone(), prop.verb.clone(), move obj))
+            }
+        }
+        return
+    }
+    if p.lex.tok_kind == .LParen {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RParen {
+            p_advance(mut p, src)?
+            let subj: TermPattern = .NamedNode(nn_rdf_nil())
+            let po: PropListResult = p_parse_property_list_not_empty(mut p, src)?
+            for sub in move po.patterns { out.push(move sub) }
+            for prop in move po.props {
+                for obj in move prop.objects {
+                    out.push(TriplePattern.new(subj.clone(), prop.verb.clone(), move obj))
+                }
+            }
+            return
+        }
+        p.lex.restore(saved)
+        let snode: FocusedTriples = p_parse_collection(mut p, src)?
+        let po: PropListResult = if is_verb_start(p) {
+            p_parse_property_list_not_empty(mut p, src)?
+        } else {
+            PropListResult { props: [], patterns: [] }
+        }
+        for sub in move snode.patterns { out.push(move sub) }
+        for sub in move po.patterns { out.push(move sub) }
+        for prop in move po.props {
+            for obj in move prop.objects {
+                out.push(TriplePattern.new(snode.focus.clone(), prop.verb.clone(), move obj))
+            }
+        }
+        return
+    }
+
+    let subj: TermPattern = p_parse_var_or_term(mut p, src)?
+    let po: PropListResult = p_parse_property_list_not_empty(mut p, src)?
+    for sub in move po.patterns { out.push(move sub) }
+    for prop in move po.props {
+        for obj in move prop.objects {
+            out.push(TriplePattern.new(subj.clone(), prop.verb.clone(), move obj))
+        }
+    }
+}
+
+priv fn p_parse_verb(mut p: Parser, src: [u8]) -> NamedNodePattern fails { SparqlError } {
+    if p_at_kw(p, .KwA) {
+        p_advance(mut p, src)?
+        return .NamedNode(nn_rdf_type())
+    }
+    p_parse_var_or_iri(mut p, src)?
+}
+
+priv fn p_parse_property_list_not_empty(mut p: Parser, src: [u8]) -> PropListResult fails { SparqlError } {
+    let props: Vec<PropObjects> = Vec.with_capacity(4u64)
+    let patterns: Vec<TriplePattern> = []
+
+    let verb: NamedNodePattern = p_parse_verb(mut p, src)?
+    let objs: Vec<TermPattern> = p_parse_object_list(mut p, src, mut patterns)?
+    props.push(PropObjects { verb, objects: objs })
+
+    while p.lex.tok_kind == .Semicolon {
+        p_advance(mut p, src)?
+        while p.lex.tok_kind == .Semicolon {
+            p_advance(mut p, src)?
+        }
+        if !is_verb_start(p) {
+            break
+        }
+        let v2: NamedNodePattern = p_parse_verb(mut p, src)?
+        let o2: Vec<TermPattern> = p_parse_object_list(mut p, src, mut patterns)?
+        props.push(PropObjects { verb: v2, objects: o2 })
+    }
+    PropListResult { props, patterns }
+}
+
+priv fn p_parse_object_list(mut p: Parser, src: [u8], mut patterns: Vec<TriplePattern>) -> Vec<TermPattern> fails { SparqlError } {
+    let objs: Vec<TermPattern> = Vec.with_capacity(2u64)
+    let first: FocusedTriples = p_parse_graph_node(mut p, src)?
+    objs.push(first.focus)
+    for sub in move first.patterns { patterns.push(move sub) }
+    while p.lex.tok_kind == .Comma {
+        p_advance(mut p, src)?
+        let next: FocusedTriples = p_parse_graph_node(mut p, src)?
+        objs.push(next.focus)
+        for sub in move next.patterns { patterns.push(move sub) }
+    }
+    objs
+}
+
+priv fn p_parse_graph_node(mut p: Parser, src: [u8]) -> FocusedTriples fails { SparqlError } {
+    if p.lex.tok_kind == .LBracket {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RBracket {
+            p_advance(mut p, src)?
+            return FocusedTriples { focus: .BlankNode(p_fresh_bnode(mut p)), patterns: [] }
+        }
+        p.lex.restore(saved)
+        return p_parse_blank_node_property_list(mut p, src)?
+    }
+    if p.lex.tok_kind == .LParen {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p.lex.tok_kind == .RParen {
+            p_advance(mut p, src)?
+            return FocusedTriples { focus: .NamedNode(nn_rdf_nil()), patterns: [] }
+        }
+        p.lex.restore(saved)
+        return p_parse_collection(mut p, src)?
+    }
+    let term: TermPattern = p_parse_var_or_term(mut p, src)?
+    FocusedTriples { focus: term, patterns: [] }
+}
+
+priv fn p_parse_blank_node_property_list(mut p: Parser, src: [u8]) -> FocusedTriples fails { SparqlError } {
+    p_enter_depth(mut p)?
+    p_expect_kind(mut p, src, .LBracket, "'['")?
+    let po: PropListResult = p_parse_property_list_not_empty(mut p, src)?
+    p_expect_kind(mut p, src, .RBracket, "']'")?
+    p_leave_depth(mut p)
+    let bnode: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+    let patterns: Vec<TriplePattern> = po.patterns
+    for prop in move po.props {
+        for obj in move prop.objects {
+            patterns.push(TriplePattern.new(bnode.clone(), prop.verb.clone(), move obj))
+        }
+    }
+    FocusedTriples { focus: bnode, patterns }
+}
+
+priv fn p_parse_collection(mut p: Parser, src: [u8]) -> FocusedTriples fails { SparqlError } {
+    p_enter_depth(mut p)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let items: Vec<FocusedTriples> = Vec.with_capacity(4u64)
+    while p.lex.tok_kind != .RParen && p.lex.tok_kind != .Eof {
+        items.push(p_parse_graph_node(mut p, src)?)
+    }
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    p_leave_depth(mut p)
+    if items.is_empty() {
+        return FocusedTriples { focus: .NamedNode(nn_rdf_nil()), patterns: [] }
+    }
+    let patterns: Vec<TriplePattern> = Vec.with_capacity(items.len() * 2u64)
+    let cur: TermPattern = .NamedNode(nn_rdf_nil())
+    let idx: u64 = items.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let bnode: TermPattern = .BlankNode(p_fresh_bnode(mut p))
+        patterns.push(TriplePattern.new(bnode.clone(), .NamedNode(nn_rdf_first()), items[idx].focus.clone()))
+        patterns.push(TriplePattern.new(bnode.clone(), .NamedNode(nn_rdf_rest()), cur))
+        cur = bnode
+        for sub in items[idx].patterns {
+            patterns.push(sub.clone())
+        }
+    }
+    FocusedTriples { focus: cur, patterns }
+}
+
+priv fn p_parse_var_or_term(mut p: Parser, src: [u8]) -> TermPattern fails { SparqlError } {
+    let k: TokenKind = p.lex.tok_kind
+    if k == .Var {
+        return .Variable(p_parse_var(mut p, src)?)
+    }
+    if p_at_iri(p) {
+        return .NamedNode(p_parse_iri(mut p, src)?)
+    }
+    if p_at_string(p) {
+        return .Literal(p_parse_rdf_literal(mut p, src)?)
+    }
+    if k == .Integer || k == .Decimal || k == .Double || k == .Plus || k == .Minus {
+        return .Literal(p_parse_signed_numeric_literal(mut p, src)?)
+    }
+    if p_at_kw(p, .KwTrue) {
+        p_advance(mut p, src)?
+        return .Literal(Literal.typed("true", nn_xsd_boolean()))
+    }
+    if p_at_kw(p, .KwFalse) {
+        p_advance(mut p, src)?
+        return .Literal(Literal.typed("false", nn_xsd_boolean()))
+    }
+    if k == .BlankNodeLabel {
+        let at: u64 = p.lex.tok_pos
+        let label: str = std.text.from_utf8_slice(src[p.lex.tok_start..p.lex.tok_end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+        p_advance(mut p, src)?
+        return .BlankNode(p_record_bnode_label(mut p, move label, at)?)
+    }
+    if k == .LBracket {
+        p_advance(mut p, src)?
+        p_expect_kind(mut p, src, .RBracket, "']'")?
+        return .BlankNode(p_fresh_bnode(mut p))
+    }
+    if k == .LParen {
+        p_advance(mut p, src)?
+        p_expect_kind(mut p, src, .RParen, "')'")?
+        return .NamedNode(nn_rdf_nil())
+    }
+    if k == .Eof {
+        fail .UnexpectedEof { at: p.lex.tok_pos, expected: "term or variable" }
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "term or variable" }
+}
+
+// --- SPARQL 1.1 Update ---
+
+priv fn p_parse_update_unit(mut p: Parser, src: [u8]) -> Update fails { SparqlError } {
+    let ops: Vec<UpdateOperation> = Vec.with_capacity(4u64)
+    p_parse_prologue(mut p, src)?
+    while p.lex.tok_kind != .Eof {
+        let op: UpdateOperation = p_parse_update1(mut p, src)?
+        ops.push(move op)
+        p_clear_all_bnodes(mut p)
+        if p.lex.tok_kind == .Semicolon {
+            p_advance(mut p, src)?
+            p_parse_prologue(mut p, src)?
+        } else {
+            break
+        }
+    }
+    if p.lex.tok_kind != .Eof {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "';' or end of update" }
+    }
+    check_insert_data_shared_bnodes(ops)?
+    let base_iri: Option<str> = if p.base_iri is .Some(b) { .Some(b.clone()) } else { .None }
+    Update { base_iri, operations: ops }
+}
+
+priv fn check_insert_data_shared_bnodes(ops: Vec<UpdateOperation>) fails { SparqlError } {
+    let insert_count: u64 = 0u64
+    for op in ops {
+        if op is .InsertData { .. } {
+            insert_count += 1u64
+        }
+    }
+    if insert_count < 2u64 {
+        return
+    }
+    let seen_global: Vec<str> = []
+    for op in ops {
+        if op is .InsertData { data } {
+            let local: Vec<str> = []
+            for q in data {
+                if q.subject is .BlankNode(b) {
+                    for g in seen_global {
+                        if g == b.id {
+                            fail .SharedBlankNode { at: 0u64, label: b.id.clone() }
+                        }
+                    }
+                    let has: bool = for l in local {
+                        if l == b.id { break true }
+                    } else {
+                        false
+                    }
+                    if !has { local.push(b.id.clone()) }
+                }
+                if q.object is .BlankNode(b) {
+                    for g in seen_global {
+                        if g == b.id {
+                            fail .SharedBlankNode { at: 0u64, label: b.id.clone() }
+                        }
+                    }
+                    let has: bool = for l in local {
+                        if l == b.id { break true }
+                    } else {
+                        false
+                    }
+                    if !has { local.push(b.id.clone()) }
+                }
+            }
+            for l in move local {
+                seen_global.push(move l)
+            }
+        }
+    }
+}
+
+priv fn p_parse_silent_opt(mut p: Parser, src: [u8]) -> bool fails { SparqlError } {
+    if p_at_kw(p, .Silent) {
+        p_advance(mut p, src)?
+        return true
+    }
+    false
+}
+
+priv fn p_parse_graph_ref(mut p: Parser, src: [u8]) -> NamedNode fails { SparqlError } {
+    p_expect_kw(mut p, src, .Graph, "GRAPH")?
+    p_parse_iri(mut p, src)?
+}
+
+priv fn p_parse_graph_ref_all(mut p: Parser, src: [u8]) -> GraphTarget fails { SparqlError } {
+    if p_at_kw(p, .Graph) {
+        return .NamedNode(p_parse_graph_ref(mut p, src)?)
+    }
+    if p_at_kw(p, .Default) {
+        p_advance(mut p, src)?
+        return .DefaultGraph
+    }
+    if p_at_kw(p, .Named) {
+        p_advance(mut p, src)?
+        return .NamedGraphs
+    }
+    if p_at_kw(p, .All) {
+        p_advance(mut p, src)?
+        return .AllGraphs
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "GRAPH <iri>, DEFAULT, NAMED, or ALL" }
+}
+
+priv fn p_parse_graph_or_default(mut p: Parser, src: [u8]) -> GraphName fails { SparqlError } {
+    if p_at_kw(p, .Default) {
+        p_advance(mut p, src)?
+        return .DefaultGraph
+    }
+    if p_at_kw(p, .Graph) {
+        p_advance(mut p, src)?
+    }
+    .NamedNode(p_parse_iri(mut p, src)?)
+}
+
+priv fn p_parse_update1(mut p: Parser, src: [u8]) -> UpdateOperation fails { SparqlError } {
+    if p_at_kw(p, .Load) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let source: NamedNode = p_parse_iri(mut p, src)?
+        let destination: GraphName = if p_at_kw(p, .Into) {
+            p_advance(mut p, src)?
+            .NamedNode(p_parse_graph_ref(mut p, src)?)
+        } else {
+            .DefaultGraph
+        }
+        return .Load { silent, source, destination }
+    }
+    if p_at_kw(p, .Clear) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let graph: GraphTarget = p_parse_graph_ref_all(mut p, src)?
+        return .Clear { silent, graph }
+    }
+    if p_at_kw(p, .Drop) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let graph: GraphTarget = p_parse_graph_ref_all(mut p, src)?
+        return .Drop { silent, graph }
+    }
+    if p_at_kw(p, .Create) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let graph: NamedNode = p_parse_graph_ref(mut p, src)?
+        return .Create { silent, graph }
+    }
+    if p_at_kw(p, .Add) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let source: GraphName = p_parse_graph_or_default(mut p, src)?
+        p_expect_kw(mut p, src, .To, "TO")?
+        let destination: GraphName = p_parse_graph_or_default(mut p, src)?
+        return .Add { silent, source, destination }
+    }
+    if p_at_kw(p, .Move) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let source: GraphName = p_parse_graph_or_default(mut p, src)?
+        p_expect_kw(mut p, src, .To, "TO")?
+        let destination: GraphName = p_parse_graph_or_default(mut p, src)?
+        return .Move { silent, source, destination }
+    }
+    if p_at_kw(p, .Copy) {
+        p_advance(mut p, src)?
+        let silent: bool = p_parse_silent_opt(mut p, src)?
+        let source: GraphName = p_parse_graph_or_default(mut p, src)?
+        p_expect_kw(mut p, src, .To, "TO")?
+        let destination: GraphName = p_parse_graph_or_default(mut p, src)?
+        return .Copy { silent, source, destination }
+    }
+    if p_at_kw(p, .Insert) {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p_at_kw(p, .Data) {
+            p_advance(mut p, src)?
+            let data: Vec<Quad> = p_parse_quad_data(mut p, src)?
+            return .InsertData { data }
+        }
+        p.lex.restore(saved)
+        return p_parse_modify(mut p, src)?
+    }
+    if p_at_kw(p, .Delete) {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p_at_kw(p, .Data) {
+            p_advance(mut p, src)?
+            let data: Vec<GroundQuad> = p_parse_ground_quad_data(mut p, src)?
+            return .DeleteData { data }
+        }
+        if p_at_kw(p, .Where) {
+            let at: u64 = p.lex.tok_pos
+            p_advance(mut p, src)?
+            let qpats: Vec<QuadPattern> = p_parse_quad_pattern(mut p, src)?
+            let pat_acc: Option<GraphPattern> = .None
+            let delete: Vec<GroundQuadPattern> = Vec.with_capacity(qpats.len())
+            for q in move qpats {
+                let tp: TriplePattern = TriplePattern.new(q.subject.clone(), q.predicate.clone(), q.object.clone())
+                let bgp: GraphPattern = .Bgp { patterns: [tp] }
+                let piece: GraphPattern = match q.graph_name {
+                    .NamedNode(gn) => .Graph { name: .NamedNode(gn.clone()), inner: Box.new(move bgp) },
+                    .Variable(v) => .Graph { name: .Variable(v.clone()), inner: Box.new(move bgp) },
+                    .DefaultGraph => bgp,
+                }
+                pat_acc = match move pat_acc {
+                    .Some(prev) => .Some(new_join(move prev, move piece)),
+                    .None => .Some(move piece),
+                }
+                delete.push(quad_pattern_to_ground(move q, at)?)
+            }
+            let pattern: GraphPattern = match move pat_acc {
+                .Some(g) => g,
+                .None => GraphPattern.empty(),
+            }
+            return .DeleteInsert { delete, insert: [], using: .None, pattern: Box.new(move pattern) }
+        }
+        p.lex.restore(saved)
+        return p_parse_modify(mut p, src)?
+    }
+    if p_at_kw(p, .With) {
+        return p_parse_modify(mut p, src)?
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "SPARQL 1.1 Update operation" }
+}
+
+priv fn p_parse_modify(mut p: Parser, src: [u8]) -> UpdateOperation fails { SparqlError } {
+    let with_graph: Option<NamedNode> = if p_at_kw(p, .With) {
+        p_advance(mut p, src)?
+        .Some(p_parse_iri(mut p, src)?)
+    } else {
+        .None
+    }
+
+    let delete: Vec<GroundQuadPattern> = []
+    let insert: Vec<QuadPattern> = []
+
+    if p_at_kw(p, .Delete) {
+        let at: u64 = p.lex.tok_pos
+        p_advance(mut p, src)?
+        let qpats: Vec<QuadPattern> = p_parse_quad_pattern(mut p, src)?
+        for q in move qpats {
+            delete.push(quad_pattern_to_ground(move q, at)?)
+        }
+        p_clear_current_bnodes(mut p)
+        if p_at_kw(p, .Insert) {
+            p_advance(mut p, src)?
+            insert = p_parse_quad_pattern(mut p, src)?
+            p_clear_current_bnodes(mut p)
+        }
+    } else if p_at_kw(p, .Insert) {
+        p_advance(mut p, src)?
+        insert = p_parse_quad_pattern(mut p, src)?
+        p_clear_current_bnodes(mut p)
+    } else {
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "DELETE or INSERT clause" }
+    }
+
+    let using: Option<QueryDataset> = if p_at_kw(p, .Using) {
+        let def_g: Vec<NamedNode> = []
+        let nam_g: Vec<NamedNode> = []
+        while p_at_kw(p, .Using) {
+            p_advance(mut p, src)?
+            if p_at_kw(p, .Named) {
+                p_advance(mut p, src)?
+                nam_g.push(p_parse_iri(mut p, src)?)
+            } else {
+                def_g.push(p_parse_iri(mut p, src)?)
+            }
+        }
+        .Some(QueryDataset { default_graphs: def_g, named_graphs: .Some(nam_g) })
+    } else {
+        .None
+    }
+
+    p_expect_kw(mut p, src, .Where, "WHERE")?
+    let pattern: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+
+    if with_graph is .Some(wg) {
+        let dlen: u64 = delete.len()
+        let i: u64 = 0u64
+        while i < dlen {
+            if delete[i].graph_name == .DefaultGraph {
+                delete[i].graph_name = .NamedNode(wg.clone())
+            }
+            i += 1u64
+        }
+        let ilen: u64 = insert.len()
+        let j: u64 = 0u64
+        while j < ilen {
+            if insert[j].graph_name == .DefaultGraph {
+                insert[j].graph_name = .NamedNode(wg.clone())
+            }
+            j += 1u64
+        }
+        if using is .None {
+            using = .Some(QueryDataset { default_graphs: [wg], named_graphs: .None })
+        }
+    }
+
+    .DeleteInsert { delete, insert, using, pattern: Box.new(move pattern) }
+}
+
+priv fn p_parse_quad_pattern(mut p: Parser, src: [u8]) -> Vec<QuadPattern> fails { SparqlError } {
+    p_expect_kind(mut p, src, .LBrace, "'{'")?
+    let quads: Vec<QuadPattern> = Vec.with_capacity(8u64)
+    while p.lex.tok_kind != .RBrace && p.lex.tok_kind != .Eof {
+        if p_at_kw(p, .Graph) {
+            p_advance(mut p, src)?
+            let gn_pat: NamedNodePattern = p_parse_var_or_iri(mut p, src)?
+            let gname: GraphNamePattern = match gn_pat {
+                .NamedNode(n) => .NamedNode(n),
+                .Variable(v) => .Variable(v),
+            }
+            p_expect_kind(mut p, src, .LBrace, "'{'")?
+            if p.lex.tok_kind != .RBrace {
+                let triples: Vec<TriplePattern> = p_parse_triples_template(mut p, src)?
+                for tp in move triples {
+                    quads.push(QuadPattern {
+                        subject: tp.subject,
+                        predicate: tp.predicate,
+                        object: tp.object,
+                        graph_name: gname.clone(),
+                    })
+                }
+            }
+            p_expect_kind(mut p, src, .RBrace, "'}'")?
+            if p.lex.tok_kind == .Dot {
+                p_advance(mut p, src)?
+            }
+        } else {
+            let triples: Vec<TriplePattern> = p_parse_triples_template(mut p, src)?
+            for tp in move triples {
+                quads.push(QuadPattern {
+                    subject: tp.subject,
+                    predicate: tp.predicate,
+                    object: tp.object,
+                    graph_name: .DefaultGraph,
+                })
+            }
+        }
+    }
+    p_expect_kind(mut p, src, .RBrace, "'}'")?
+    quads
+}
+
+priv fn p_parse_quad_data(mut p: Parser, src: [u8]) -> Vec<Quad> fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    let qpats: Vec<QuadPattern> = p_parse_quad_pattern(mut p, src)?
+    let out: Vec<Quad> = Vec.with_capacity(qpats.len())
+    for q in move qpats {
+        let subj: NamedOrBlankNode = match q.subject {
+            .NamedNode(n) => .NamedNode(n),
+            .BlankNode(b) => .BlankNode(b),
+            _ => fail .SemanticError { at, message: "variables and literals are not allowed as subject in INSERT DATA" },
+        }
+        let pred: NamedNode = match q.predicate {
+            .NamedNode(n) => n,
+            .Variable(_) => fail .SemanticError { at, message: "variables are not allowed in INSERT DATA" },
+        }
+        let obj: Term = match q.object {
+            .NamedNode(n) => .NamedNode(n),
+            .BlankNode(b) => .BlankNode(b),
+            .Literal(l) => .Literal(l),
+            .Variable(_) => fail .SemanticError { at, message: "variables are not allowed in INSERT DATA" },
+        }
+        let gname: GraphName = match q.graph_name {
+            .NamedNode(n) => .NamedNode(n),
+            .DefaultGraph => .DefaultGraph,
+            .Variable(_) => fail .SemanticError { at, message: "variables are not allowed in INSERT DATA" },
+        }
+        out.push(Quad { subject: subj, predicate: pred, object: obj, graph_name: gname })
+    }
+    out
+}
+
+priv fn p_parse_ground_quad_data(mut p: Parser, src: [u8]) -> Vec<GroundQuad> fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    let qpats: Vec<QuadPattern> = p_parse_quad_pattern(mut p, src)?
+    let out: Vec<GroundQuad> = Vec.with_capacity(qpats.len())
+    for q in move qpats {
+        let subj: NamedNode = match q.subject {
+            .NamedNode(n) => n,
+            _ => fail .SemanticError { at, message: "variables, blank nodes, and literals are not allowed as subject in DELETE DATA" },
+        }
+        let pred: NamedNode = match q.predicate {
+            .NamedNode(n) => n,
+            .Variable(_) => fail .SemanticError { at, message: "variables are not allowed in DELETE DATA" },
+        }
+        let obj: GroundTerm = match q.object {
+            .NamedNode(n) => .NamedNode(n),
+            .Literal(l) => .Literal(l),
+            _ => fail .SemanticError { at, message: "variables and blank nodes are not allowed in DELETE DATA" },
+        }
+        let gname: GraphName = match q.graph_name {
+            .NamedNode(n) => .NamedNode(n),
+            .DefaultGraph => .DefaultGraph,
+            .Variable(_) => fail .SemanticError { at, message: "variables are not allowed in DELETE DATA" },
+        }
+        out.push(GroundQuad { subject: subj, predicate: pred, object: obj, graph_name: gname })
+    }
+    out
+}
+
+priv fn term_pattern_to_ground(move tp: TermPattern, at: u64) -> GroundTermPattern fails { SparqlError } {
+    match tp {
+        .NamedNode(n) => .NamedNode(n),
+        .Literal(l) => .Literal(l),
+        .Variable(v) => .Variable(v),
+        .BlankNode(_) => fail .SemanticError { at, message: "blank nodes are not allowed in DELETE templates" },
+    }
+}
+
+priv fn quad_pattern_to_ground(move q: QuadPattern, at: u64) -> GroundQuadPattern fails { SparqlError } {
+    GroundQuadPattern {
+        subject: term_pattern_to_ground(q.subject, at)?,
+        predicate: q.predicate,
+        object: term_pattern_to_ground(q.object, at)?,
+        graph_name: q.graph_name,
+    }
+}

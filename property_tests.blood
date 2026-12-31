@@ -1,0 +1,122 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` validator proofs and `std.Tape`
+/// property/round-trip/fuzz tests for `sparql_parser`.
+namespace sparql_parser
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validators() -> bool {
+    let i1: bool = is_valid_iri("http://www.wikidata.org/entity/Q42")
+    let i2: bool = is_valid_iri("urn:isbn:0451450523")
+    let i3: bool = !is_valid_iri("relative/path")
+    let i4: bool = !is_valid_iri("http://bad space.example/")
+    let i5: bool = !is_valid_iri("http://bad%2G.example/")
+
+    let l1: bool = is_valid_lang_tag("en")
+    let l2: bool = is_valid_lang_tag("pt-BR")
+    let l3: bool = is_valid_lang_tag("zh-Hant-TW")
+    let l4: bool = !is_valid_lang_tag("")
+    let l5: bool = !is_valid_lang_tag("123")
+    let l6: bool = !is_valid_lang_tag("en-")
+
+    let k1: bool = is_sparql_keyword("SELECT")
+    let k2: bool = is_sparql_keyword("encode_for_uri")
+    let k3: bool = is_sparql_keyword("group_concat")
+    let k4: bool = is_sparql_keyword("a")
+    let k5: bool = !is_sparql_keyword("A")
+    let k6: bool = !is_sparql_keyword("TRUE")
+    let k7: bool = is_sparql_keyword("true")
+    let k8: bool = !is_sparql_keyword("foobar")
+
+    i1 && i2 && i3 && i4 && i5
+        && l1 && l2 && l3 && l4 && l5 && l6
+        && k1 && k2 && k3 && k4 && k5 && k6 && k7 && k8
+}
+
+test "budget: IRI, language-tag, and keyword validators perform 0 heap allocations" {
+    assert zero_alloc_validators()
+}
+
+priv fn draw_pred(mut t: std.Tape) -> str {
+    let preds: [str; 6] = ["ex:type", "ex:name", "ex:knows", "ex:age", "ex:parent", "a"]
+    preds[t.pick(6u64)].clone()
+}
+
+priv fn draw_obj(mut t: std.Tape) -> str {
+    let objs: [str; 8] = ["?o", "?y", "?label", "ex:Item", "\"hello\"@en", "42", "true", "3.14"]
+    objs[t.pick(8u64)].clone()
+}
+
+priv fn draw_sparql_query(mut t: std.Tape) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("PREFIX ex: <http://example.org/> ")
+    let form: u64 = t.pick(3u64)
+    if form == 0u64 {
+        let mod_k: u64 = t.pick(3u64)
+        if mod_k == 0u64 { out.push_str("SELECT ") }
+        else if mod_k == 1u64 { out.push_str("SELECT DISTINCT ") }
+        else { out.push_str("SELECT REDUCED ") }
+        if t.pick(2u64) == 0u64 {
+            out.push_str("* ")
+        } else {
+            out.push_str("?s ?o ")
+        }
+    } else if form == 1u64 {
+        out.push_str("ASK ")
+    } else {
+        out.push_str("CONSTRUCT { ?s ex:out ?o } ")
+    }
+
+    out.push_str("WHERE { ?s ")
+    out.push_str(draw_pred(mut t))
+    out.push_str(" ?o . ")
+
+    let extra: u64 = t.pick(5u64)
+    if extra == 1u64 {
+        out.push_str("OPTIONAL { ?s ")
+        out.push_str(draw_pred(mut t))
+        out.push_str(" ")
+        out.push_str(draw_obj(mut t))
+        out.push_str(" . } ")
+    } else if extra == 2u64 {
+        out.push_str("FILTER(?o != \"\" && BOUND(?s)) ")
+    } else if extra == 3u64 {
+        out.push_str("{ ?s ex:knows ?y } UNION { ?s ex:parent ?y } ")
+    } else if extra == 4u64 {
+        out.push_str("?s (ex:parent | ex:knows)+ ?x . ")
+    }
+    out.push_str("}")
+
+    if form == 0u64 && t.pick(2u64) == 1u64 {
+        out.push_str(" ORDER BY ASC(?s) LIMIT ")
+        out.push_u64(1u64 + t.pick(50u64))
+    }
+    out.to_str() catch { std.Malformed { .. } => "SELECT * WHERE { ?s ?p ?o }" }
+}
+
+test "tape: generated SPARQL 1.1 queries round-trip identically through to_sparql" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let q_src: str = draw_sparql_query(mut t)
+    let q1: Query = parse_query(q_src)?
+    let formatted: str = q1.to_sparql()
+    let q2: Query = parse_query(formatted)?
+    assert q2 == q1
+}
+
+test "tape: arbitrary byte streams never trap parse_query or parse_update" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(80u64)
+    let alphabet: [u8; 32] = [
+        0x20u8, 0x0Au8, 0x23u8, 0x3Cu8, 0x3Eu8, 0x7Bu8, 0x7Du8, 0x28u8,
+        0x29u8, 0x5Bu8, 0x5Du8, 0x2Eu8, 0x3Bu8, 0x2Cu8, 0x3Au8, 0x3Fu8,
+        0x24u8, 0x22u8, 0x27u8, 0x5Cu8, 0x5Eu8, 0x21u8, 0x7Cu8, 0x2Fu8,
+        0x2Au8, 0x2Bu8, 0x2Du8, 0x3Du8, 0x61u8, 0x78u8, 0x31u8, 0x40u8,
+    ]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push_byte(alphabet[t.pick(32u64)])
+    }
+    let s: str = buf.to_str()?
+    let r1: Result<Query, SparqlError> = try parse_query(s)
+    let r2: Result<Update, SparqlError> = try parse_update(s)
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+}

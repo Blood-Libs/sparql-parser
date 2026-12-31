@@ -1,0 +1,77 @@
+/// Span, depth limits, and syntax/algebra error types for `sparql_parser`.
+namespace sparql_parser
+
+/// Maximum allowed nesting depth for graph patterns, expressions, property paths, and collections.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Half-open byte span `[start, end)` into the original SPARQL source input.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Byte length of the span (`end - start`, or `0` if inverted).
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True when the span covers zero bytes.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Error returned when parsing or validating a SPARQL 1.1 Query, Update, IRI, or language tag.
+@derive(Eq, Show)
+pub enum SparqlError {
+    /// Unexpected token encountered at byte offset `at`.
+    UnexpectedToken { pub at: u64, pub expected: str },
+    /// Unexpected end of input at byte offset `at`.
+    UnexpectedEof { pub at: u64, pub expected: str },
+    /// Unterminated string literal or IRI reference starting at byte offset `at`.
+    UnterminatedToken { pub at: u64, pub kind: str },
+    /// Invalid escape sequence (`\t`, `\uXXXX`, `\UXXXXXXXX`, etc.) at byte offset `at`.
+    InvalidEscape { pub at: u64 },
+    /// Invalid or unresolvable IRI at byte offset `at`.
+    InvalidIri { pub at: u64, pub detail: str },
+    /// Invalid BCP-47 language tag at byte offset `at`.
+    InvalidLanguageTag { pub at: u64 },
+    /// Prefix name referenced before declaration at byte offset `at`.
+    UnknownPrefix { pub at: u64, pub prefix: str },
+    /// Invalid integer literal (e.g. negative or overflow in `LIMIT`/`OFFSET`) at byte offset `at`.
+    InvalidInteger { pub at: u64 },
+    /// Invalid UTF-8 bytes encountered in input at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Nesting depth exceeded `MAX_DEPTH` at byte offset `at`.
+    MaxDepthExceeded { pub at: u64, pub limit: u64 },
+    /// Semantic / static SPARQL 1.1 constraint violation (duplicate variable, BIND override, etc.).
+    SemanticError { pub at: u64, pub message: str },
+    /// Blank node label reused across separate basic graph patterns or `INSERT DATA` blocks.
+    SharedBlankNode { pub at: u64, pub label: str },
+}
+
+/// Format a `SparqlError` into a human-readable diagnostic message.
+pub fn SparqlError.format(e: SparqlError) -> str {
+    match e {
+        .UnexpectedToken { at, expected } => "unexpected token at byte ${at}: expected ${expected}",
+        .UnexpectedEof { at, expected } => "unexpected end of input at byte ${at}: expected ${expected}",
+        .UnterminatedToken { at, kind } => "unterminated ${kind} starting at byte ${at}",
+        .InvalidEscape { at } => "invalid escape sequence at byte ${at}",
+        .InvalidIri { at, detail } => "invalid IRI at byte ${at}: ${detail}",
+        .InvalidLanguageTag { at } => "invalid language tag at byte ${at}",
+        .UnknownPrefix { at, prefix } => "undeclared prefix '${prefix}:' at byte ${at}",
+        .InvalidInteger { at } => "invalid non-negative integer at byte ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte ${at}",
+        .MaxDepthExceeded { at, limit } => "maximum nesting depth (${limit}) exceeded at byte ${at}",
+        .SemanticError { at, message } => "SPARQL semantic error at byte ${at}: ${message}",
+        .SharedBlankNode { at, label } => "blank node _:${label} cannot be shared across blocks at byte ${at}",
+    }
+}

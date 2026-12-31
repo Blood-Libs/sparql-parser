@@ -1,0 +1,545 @@
+/// W3C SPARQL 1.1 Query & Update Algebra AST types (`Query`, `Update`, `GraphPattern`,
+/// `Expression`, `PropertyPathExpression`, `AggregateExpression`, `OrderExpression`).
+namespace sparql_parser
+
+/// A SPARQL 1.1 property path expression.
+@derive(Eq, Show)
+pub enum PropertyPathExpression {
+    NamedNode(NamedNode),
+    Reverse(Box<PropertyPathExpression>),
+    Sequence { pub left: Box<PropertyPathExpression>, pub right: Box<PropertyPathExpression> },
+    Alternative { pub left: Box<PropertyPathExpression>, pub right: Box<PropertyPathExpression> },
+    ZeroOrMore(Box<PropertyPathExpression>),
+    OneOrMore(Box<PropertyPathExpression>),
+    ZeroOrOne(Box<PropertyPathExpression>),
+    NegatedPropertySet(Vec<NamedNode>),
+}
+
+/// Built-in SPARQL 1.1 scalar function or custom IRI function.
+@derive(Eq, Hash, Show)
+pub enum Function {
+    Str,
+    Lang,
+    LangMatches,
+    Datatype,
+    Iri,
+    BNode,
+    Rand,
+    Abs,
+    Ceil,
+    Floor,
+    Round,
+    Concat,
+    SubStr,
+    StrLen,
+    Replace,
+    UCase,
+    LCase,
+    EncodeForUri,
+    Contains,
+    StrStarts,
+    StrEnds,
+    StrBefore,
+    StrAfter,
+    Year,
+    Month,
+    Day,
+    Hours,
+    Minutes,
+    Seconds,
+    Timezone,
+    Tz,
+    Now,
+    Uuid,
+    StrUuid,
+    Md5,
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+    StrLang,
+    StrDt,
+    IsIri,
+    IsBlank,
+    IsLiteral,
+    IsNumeric,
+    Regex,
+    Custom(NamedNode),
+}
+
+/// A SPARQL 1.1 filter / projection / bind expression.
+@derive(Eq, Show)
+pub enum Expression {
+    NamedNode(NamedNode),
+    Literal(Literal),
+    Variable(Variable),
+    Or { pub left: Box<Expression>, pub right: Box<Expression> },
+    And { pub left: Box<Expression>, pub right: Box<Expression> },
+    Equal { pub left: Box<Expression>, pub right: Box<Expression> },
+    SameTerm { pub left: Box<Expression>, pub right: Box<Expression> },
+    Greater { pub left: Box<Expression>, pub right: Box<Expression> },
+    GreaterOrEqual { pub left: Box<Expression>, pub right: Box<Expression> },
+    Less { pub left: Box<Expression>, pub right: Box<Expression> },
+    LessOrEqual { pub left: Box<Expression>, pub right: Box<Expression> },
+    In { pub expr: Box<Expression>, pub list: Vec<Expression> },
+    Add { pub left: Box<Expression>, pub right: Box<Expression> },
+    Subtract { pub left: Box<Expression>, pub right: Box<Expression> },
+    Multiply { pub left: Box<Expression>, pub right: Box<Expression> },
+    Divide { pub left: Box<Expression>, pub right: Box<Expression> },
+    UnaryPlus(Box<Expression>),
+    UnaryMinus(Box<Expression>),
+    Not(Box<Expression>),
+    Exists(Box<GraphPattern>),
+    Bound(Variable),
+    If { pub cond: Box<Expression>, pub then_expr: Box<Expression>, pub else_expr: Box<Expression> },
+    Coalesce(Vec<Expression>),
+    FunctionCall { pub function: Function, pub args: Vec<Expression> },
+}
+
+/// Aggregate function name used in `AggregateExpression.FunctionCall`.
+@derive(Eq, Hash, Show)
+pub enum AggregateFunction {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    GroupConcat { pub separator: Option<str> },
+    Sample,
+    Custom(NamedNode),
+}
+
+/// A SPARQL 1.1 set/aggregate function expression (bound inside `GraphPattern.Group`).
+@derive(Eq, Show)
+pub enum AggregateExpression {
+    CountSolutions { pub distinct: bool },
+    FunctionCall {
+        pub name: AggregateFunction,
+        pub expr: Expression,
+        pub distinct: bool,
+    },
+}
+
+/// An aggregate binding `(variable, aggregate)` inside `GraphPattern.Group`.
+@derive(Eq, Show)
+pub struct AggregateBinding {
+    pub variable: Variable,
+    pub aggregate: AggregateExpression,
+}
+
+/// An ordering comparator in `GraphPattern.OrderBy`.
+@derive(Eq, Show)
+pub enum OrderExpression {
+    Asc(Expression),
+    Desc(Expression),
+}
+
+/// A SPARQL 1.1 query algebra graph pattern node.
+@derive(Eq, Show)
+pub enum GraphPattern {
+    Bgp { pub patterns: Vec<TriplePattern> },
+    Path {
+        pub subject: TermPattern,
+        pub path: PropertyPathExpression,
+        pub object: TermPattern,
+    },
+    Join { pub left: Box<GraphPattern>, pub right: Box<GraphPattern> },
+    LeftJoin {
+        pub left: Box<GraphPattern>,
+        pub right: Box<GraphPattern>,
+        pub expression: Option<Expression>,
+    },
+    Filter { pub expr: Expression, pub inner: Box<GraphPattern> },
+    Union { pub left: Box<GraphPattern>, pub right: Box<GraphPattern> },
+    Graph { pub name: NamedNodePattern, pub inner: Box<GraphPattern> },
+    Extend {
+        pub inner: Box<GraphPattern>,
+        pub variable: Variable,
+        pub expression: Expression,
+    },
+    Minus { pub left: Box<GraphPattern>, pub right: Box<GraphPattern> },
+    Values {
+        pub variables: Vec<Variable>,
+        pub bindings: Vec<Vec<Option<GroundTerm>>>,
+    },
+    OrderBy {
+        pub inner: Box<GraphPattern>,
+        pub expression: Vec<OrderExpression>,
+    },
+    Project {
+        pub inner: Box<GraphPattern>,
+        pub variables: Vec<Variable>,
+    },
+    Distinct { pub inner: Box<GraphPattern> },
+    Reduced { pub inner: Box<GraphPattern> },
+    Slice {
+        pub inner: Box<GraphPattern>,
+        pub start: u64,
+        pub length: Option<u64>,
+    },
+    Group {
+        pub inner: Box<GraphPattern>,
+        pub variables: Vec<Variable>,
+        pub aggregates: Vec<AggregateBinding>,
+    },
+    Service {
+        pub name: NamedNodePattern,
+        pub inner: Box<GraphPattern>,
+        pub silent: bool,
+    },
+}
+
+/// Empty BGP (`GraphPattern.Bgp { patterns: [] }`).
+@inline(always)
+pub fn GraphPattern.empty() -> GraphPattern {
+    .Bgp { patterns: [] }
+}
+
+/// A parsed W3C SPARQL 1.1 Query (`SELECT`, `CONSTRUCT`, `DESCRIBE`, `ASK`).
+@derive(Eq, Show)
+pub enum Query {
+    Select {
+        pub dataset: Option<QueryDataset>,
+        pub pattern: GraphPattern,
+        pub base_iri: Option<str>,
+    },
+    Construct {
+        pub template: Vec<TriplePattern>,
+        pub dataset: Option<QueryDataset>,
+        pub pattern: GraphPattern,
+        pub base_iri: Option<str>,
+    },
+    Describe {
+        pub dataset: Option<QueryDataset>,
+        pub pattern: GraphPattern,
+        pub base_iri: Option<str>,
+    },
+    Ask {
+        pub dataset: Option<QueryDataset>,
+        pub pattern: GraphPattern,
+        pub base_iri: Option<str>,
+    },
+}
+
+/// Return the base IRI declared on or provided to the query, if any.
+pub fn Query.base_iri(q: Query) -> Option<view str> {
+    match q {
+        .Select { base_iri, .. } => if base_iri is .Some(b) { .Some(b) } else { .None },
+        .Construct { base_iri, .. } => if base_iri is .Some(b) { .Some(b) } else { .None },
+        .Describe { base_iri, .. } => if base_iri is .Some(b) { .Some(b) } else { .None },
+        .Ask { base_iri, .. } => if base_iri is .Some(b) { .Some(b) } else { .None },
+    }
+}
+
+/// Return a view of the query's root `GraphPattern`.
+pub fn Query.pattern(q: Query) -> view GraphPattern {
+    match q {
+        .Select { pattern, .. } => pattern,
+        .Construct { pattern, .. } => pattern,
+        .Describe { pattern, .. } => pattern,
+        .Ask { pattern, .. } => pattern,
+    }
+}
+
+/// Return a view of the query's dataset specification, if any.
+pub fn Query.dataset(q: Query) -> Option<view QueryDataset> {
+    match q {
+        .Select { dataset, .. } => if dataset is .Some(d) { .Some(d) } else { .None },
+        .Construct { dataset, .. } => if dataset is .Some(d) { .Some(d) } else { .None },
+        .Describe { dataset, .. } => if dataset is .Some(d) { .Some(d) } else { .None },
+        .Ask { dataset, .. } => if dataset is .Some(d) { .Some(d) } else { .None },
+    }
+}
+
+/// A SPARQL 1.1 Update operation (preserving explicit `ADD`/`MOVE`/`COPY` operations).
+@derive(Eq, Show)
+pub enum UpdateOperation {
+    InsertData { pub data: Vec<Quad> },
+    DeleteData { pub data: Vec<GroundQuad> },
+    DeleteInsert {
+        pub delete: Vec<GroundQuadPattern>,
+        pub insert: Vec<QuadPattern>,
+        pub using: Option<QueryDataset>,
+        pub pattern: Box<GraphPattern>,
+    },
+    Load {
+        pub silent: bool,
+        pub source: NamedNode,
+        pub destination: GraphName,
+    },
+    Clear { pub silent: bool, pub graph: GraphTarget },
+    Create { pub silent: bool, pub graph: NamedNode },
+    Drop { pub silent: bool, pub graph: GraphTarget },
+    Add { pub silent: bool, pub source: GraphName, pub destination: GraphName },
+    Move { pub silent: bool, pub source: GraphName, pub destination: GraphName },
+    Copy { pub silent: bool, pub source: GraphName, pub destination: GraphName },
+}
+
+/// A parsed W3C SPARQL 1.1 Update request (sequence of operations with optional `BASE`).
+@derive(Eq, Show)
+pub struct Update {
+    pub base_iri: Option<str>,
+    pub operations: Vec<UpdateOperation>,
+}
+
+/// Desugar `ADD`, `COPY`, and `MOVE` into canonical `DROP` / `DELETE`/`INSERT` operations
+/// per W3C SPARQL 1.1 Update §3.1.4–3.1.6.
+pub fn Update.to_graph_operations(u: Update) -> Vec<UpdateOperation> {
+    let out: Vec<UpdateOperation> = Vec.with_capacity(u.operations.len())
+    for op in u.operations {
+        match op {
+            .Add { source, destination, .. } => {
+                if source != destination {
+                    out.push(make_copy_graph_op(source.clone(), destination.clone()))
+                }
+            },
+            .Copy { source, destination, .. } => {
+                if source != destination {
+                    out.push(.Drop { silent: true, graph: graph_name_to_target(destination.clone()) })
+                    out.push(make_copy_graph_op(source.clone(), destination.clone()))
+                }
+            },
+            .Move { silent, source, destination } => {
+                if source != destination {
+                    out.push(.Drop { silent: true, graph: graph_name_to_target(destination.clone()) })
+                    out.push(make_copy_graph_op(source.clone(), destination.clone()))
+                    out.push(.Drop { silent, graph: graph_name_to_target(source.clone()) })
+                }
+            },
+            _ => out.push(op.clone()),
+        }
+    }
+    out
+}
+
+priv fn graph_name_to_target(move gn: GraphName) -> GraphTarget {
+    match gn {
+        .NamedNode(n) => .NamedNode(n),
+        .DefaultGraph => .DefaultGraph,
+    }
+}
+
+priv fn graph_name_to_pattern(move gn: GraphName) -> GraphNamePattern {
+    match gn {
+        .NamedNode(n) => .NamedNode(n),
+        .DefaultGraph => .DefaultGraph,
+    }
+}
+
+priv fn make_copy_graph_op(move source: GraphName, move destination: GraphName) -> UpdateOperation {
+    let vs: Variable = Variable.new_unchecked("s")
+    let vp: Variable = Variable.new_unchecked("p")
+    let vo: Variable = Variable.new_unchecked("o")
+    let bgp: GraphPattern = .Bgp {
+        patterns: [TriplePattern.new(.Variable(vs.clone()), .Variable(vp.clone()), .Variable(vo.clone()))],
+    }
+    let pat: GraphPattern = match source {
+        .NamedNode(src_iri) => .Graph { name: .NamedNode(src_iri), inner: Box.new(move bgp) },
+        .DefaultGraph => bgp,
+    }
+    .DeleteInsert {
+        delete: [],
+        insert: [QuadPattern {
+            subject: .Variable(vs),
+            predicate: .Variable(vp),
+            object: .Variable(vo),
+            graph_name: graph_name_to_pattern(move destination),
+        }],
+        using: .None,
+        pattern: Box.new(move pat),
+    }
+}
+
+// --- In-scope variable discovery (W3C SPARQL 1.1 §18.2.1) ---
+
+/// Append a variable name if not already present in `out` (fast linear scan for typical small scopes).
+priv fn push_unique_var(mut out: Vec<Variable>, v: Variable) {
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        if out[i].name == v.name {
+            return
+        }
+        i += 1u64
+    }
+    out.push(v.clone())
+}
+
+/// Collect unique in-scope variables of `pattern` into `out`.
+pub fn collect_in_scope_variables(pattern: GraphPattern, mut out: Vec<Variable>) {
+    match pattern {
+        .Bgp { patterns } => {
+            for tp in patterns {
+                if tp.subject is .Variable(v) {
+                    push_unique_var(mut out, v)
+                }
+                if tp.predicate is .Variable(v) {
+                    push_unique_var(mut out, v)
+                }
+                if tp.object is .Variable(v) {
+                    push_unique_var(mut out, v)
+                }
+            }
+        },
+        .Path { subject, object, .. } => {
+            if subject is .Variable(v) {
+                push_unique_var(mut out, v)
+            }
+            if object is .Variable(v) {
+                push_unique_var(mut out, v)
+            }
+        },
+        .Join { left, right } => {
+            collect_in_scope_variables(left.view(), mut out)
+            collect_in_scope_variables(right.view(), mut out)
+        },
+        .LeftJoin { left, right, .. } => {
+            collect_in_scope_variables(left.view(), mut out)
+            collect_in_scope_variables(right.view(), mut out)
+        },
+        .Union { left, right } => {
+            collect_in_scope_variables(left.view(), mut out)
+            collect_in_scope_variables(right.view(), mut out)
+        },
+        .Graph { name, inner } => {
+            if name is .Variable(v) {
+                push_unique_var(mut out, v)
+            }
+            collect_in_scope_variables(inner.view(), mut out)
+        },
+        .Extend { inner, variable, .. } => {
+            push_unique_var(mut out, variable)
+            collect_in_scope_variables(inner.view(), mut out)
+        },
+        .Minus { left, .. } => {
+            collect_in_scope_variables(left.view(), mut out)
+        },
+        .Group { variables, aggregates, .. } => {
+            for v in variables {
+                push_unique_var(mut out, v)
+            }
+            for agg in aggregates {
+                push_unique_var(mut out, agg.variable)
+            }
+        },
+        .Values { variables, .. } => {
+            for v in variables {
+                push_unique_var(mut out, v)
+            }
+        },
+        .Project { variables, .. } => {
+            for v in variables {
+                push_unique_var(mut out, v)
+            }
+        },
+        .Service { inner, .. } => collect_in_scope_variables(inner.view(), mut out),
+        .Filter { inner, .. } => collect_in_scope_variables(inner.view(), mut out),
+        .OrderBy { inner, .. } => collect_in_scope_variables(inner.view(), mut out),
+        .Distinct { inner } => collect_in_scope_variables(inner.view(), mut out),
+        .Reduced { inner } => collect_in_scope_variables(inner.view(), mut out),
+        .Slice { inner, .. } => collect_in_scope_variables(inner.view(), mut out),
+    }
+}
+
+/// Check without allocation whether `target` is already in-scope in `pattern`.
+pub fn pattern_has_in_scope_var(pattern: GraphPattern, target: str) -> bool {
+    match pattern {
+        .Bgp { patterns } => {
+            for tp in patterns {
+                if tp.subject is .Variable(v) && v.name == target { return true }
+                if tp.predicate is .Variable(v) && v.name == target { return true }
+                if tp.object is .Variable(v) && v.name == target { return true }
+            }
+            false
+        },
+        .Path { subject, object, .. } => {
+            if subject is .Variable(v) && v.name == target { return true }
+            if object is .Variable(v) && v.name == target { return true }
+            false
+        },
+        .Join { left, right } => {
+            pattern_has_in_scope_var(left.view(), target) || pattern_has_in_scope_var(right.view(), target)
+        },
+        .LeftJoin { left, right, .. } => {
+            pattern_has_in_scope_var(left.view(), target) || pattern_has_in_scope_var(right.view(), target)
+        },
+        .Union { left, right } => {
+            pattern_has_in_scope_var(left.view(), target) || pattern_has_in_scope_var(right.view(), target)
+        },
+        .Graph { name, inner } => {
+            if name is .Variable(v) && v.name == target { return true }
+            pattern_has_in_scope_var(inner.view(), target)
+        },
+        .Extend { inner, variable, .. } => {
+            variable.name == target || pattern_has_in_scope_var(inner.view(), target)
+        },
+        .Minus { left, .. } => pattern_has_in_scope_var(left.view(), target),
+        .Group { variables, aggregates, .. } => {
+            for v in variables {
+                if v.name == target { return true }
+            }
+            for agg in aggregates {
+                if agg.variable.name == target { return true }
+            }
+            false
+        },
+        .Values { variables, .. } => {
+            for v in variables {
+                if v.name == target { return true }
+            }
+            false
+        },
+        .Project { variables, .. } => {
+            for v in variables {
+                if v.name == target { return true }
+            }
+            false
+        },
+        .Service { inner, .. } => pattern_has_in_scope_var(inner.view(), target),
+        .Filter { inner, .. } => pattern_has_in_scope_var(inner.view(), target),
+        .OrderBy { inner, .. } => pattern_has_in_scope_var(inner.view(), target),
+        .Distinct { inner } => pattern_has_in_scope_var(inner.view(), target),
+        .Reduced { inner } => pattern_has_in_scope_var(inner.view(), target),
+        .Slice { inner, .. } => pattern_has_in_scope_var(inner.view(), target),
+    }
+}
+
+/// Return all unique in-scope variables of `pattern`.
+pub fn GraphPattern.in_scope_variables(pattern: GraphPattern) -> Vec<Variable> {
+    let vars: Vec<Variable> = Vec.with_capacity(8u64)
+    collect_in_scope_variables(pattern, mut vars)
+    vars
+}
+
+/// Lexicographic UTF-8 byte comparison between two `str` values (matches Rust `str::cmp`).
+pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let na: u64 = ab.len()
+    let nb: u64 = bb.len()
+    let m: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < m {
+        let ca: u8 = ab[i]
+        let cb: u8 = bb[i]
+        if ca < cb {
+            return .Less
+        }
+        if ca > cb {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if na < nb {
+        .Less
+    } else if na > nb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Sort a `Vec<Variable>` in ascending lexicographic order of variable name.
+pub fn sort_variables(mut vars: Vec<Variable>) {
+    vars.sort_by { (a: Variable, b: Variable) -> Ordering => cmp_str_bytes(a.name, b.name) }
+}

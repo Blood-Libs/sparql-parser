@@ -1,0 +1,257 @@
+/// RDF 1.1 terms, variables, triple/quad patterns, and dataset specifications for SPARQL 1.1.
+namespace sparql_parser
+
+/// An RDF 1.1 IRI (`<http://...>`).
+@derive(Eq, Hash, Show)
+pub struct NamedNode {
+    pub iri: str,
+}
+
+/// Construct a `NamedNode` without re-validating `iri`.
+@inline(always)
+pub fn NamedNode.new_unchecked(move iri: str) -> NamedNode {
+    NamedNode { iri }
+}
+
+/// Construct a validated absolute `NamedNode`.
+pub fn NamedNode.new(iri: str) -> NamedNode fails { SparqlError } {
+    if !is_valid_iri(iri) {
+        fail .InvalidIri { at: 0u64, detail: "not a valid absolute IRI" }
+    }
+    NamedNode { iri: iri.clone() }
+}
+
+/// Return the IRI string view.
+@inline(always)
+pub fn NamedNode.as_str(n: NamedNode) -> view str {
+    n.iri
+}
+
+/// An RDF 1.1 blank node (`_:label`).
+@derive(Eq, Hash, Show)
+pub struct BlankNode {
+    pub id: str,
+}
+
+/// Construct a `BlankNode`.
+@inline(always)
+pub fn BlankNode.new_unchecked(move id: str) -> BlankNode {
+    BlankNode { id }
+}
+
+/// Return the blank node identifier string view.
+@inline(always)
+pub fn BlankNode.as_str(b: BlankNode) -> view str {
+    b.id
+}
+
+/// A SPARQL query variable (`?name` or `$name`, stored without leading sigil).
+@derive(Eq, Hash, Show)
+pub struct Variable {
+    pub name: str,
+}
+
+/// Construct a `Variable` from its unprefixed name.
+@inline(always)
+pub fn Variable.new_unchecked(move name: str) -> Variable {
+    Variable { name }
+}
+
+/// Return the variable name string view (without `?`/`$`).
+@inline(always)
+pub fn Variable.as_str(v: Variable) -> view str {
+    v.name
+}
+
+/// An RDF 1.1 literal value.
+@derive(Eq, Hash, Show)
+pub enum Literal {
+    /// Simple `xsd:string` literal (`"abc"`).
+    Simple { pub value: str },
+    /// Language-tagged `rdf:langString` literal (`"abc"@en`, language normalized to lowercase).
+    LanguageTagged { pub value: str, pub language: str },
+    /// Typed literal (`"42"^^<http://www.w3.org/2001/XMLSchema#integer>`).
+    Typed { pub value: str, pub datatype: NamedNode },
+}
+
+/// Construct a simple `xsd:string` literal.
+@inline(always)
+pub fn Literal.simple(move value: str) -> Literal {
+    .Simple { value }
+}
+
+/// Construct a language-tagged literal (`rdf:langString`).
+@inline(always)
+pub fn Literal.language_tagged(move value: str, move language: str) -> Literal {
+    .LanguageTagged { value, language }
+}
+
+/// Construct a typed literal (collapsing `xsd:string` to `.Simple` to match RDF 1.1 / `oxrdf`).
+@inline(always)
+pub fn Literal.typed(move value: str, move datatype: NamedNode) -> Literal {
+    if datatype.iri == XSD_STRING {
+        .Simple { value }
+    } else {
+        .Typed { value, datatype }
+    }
+}
+
+/// Return the lexical value view of a `Literal`.
+@inline(always)
+pub fn Literal.value(l: Literal) -> view str {
+    match l {
+        .Simple { value } => value,
+        .LanguageTagged { value, .. } => value,
+        .Typed { value, .. } => value,
+    }
+}
+
+/// Return the RDF 1.1 datatype IRI string of a `Literal`.
+@inline(always)
+pub fn Literal.datatype_iri(l: Literal) -> str {
+    match l {
+        .Simple { .. } => XSD_STRING,
+        .LanguageTagged { .. } => RDF_LANG_STRING,
+        .Typed { datatype, .. } => datatype.iri.clone(),
+    }
+}
+
+/// Return the language tag view of a `Literal`, if language-tagged.
+@inline(always)
+pub fn Literal.language(l: Literal) -> Option<view str> {
+    match l {
+        .LanguageTagged { language, .. } => .Some(language),
+        _ => .None,
+    }
+}
+
+/// Union of IRI and blank node (subject of an RDF triple/quad).
+@derive(Eq, Hash, Show)
+pub enum NamedOrBlankNode {
+    NamedNode(NamedNode),
+    BlankNode(BlankNode),
+}
+
+/// Concrete RDF 1.1 term (no variables).
+@derive(Eq, Hash, Show)
+pub enum Term {
+    NamedNode(NamedNode),
+    BlankNode(BlankNode),
+    Literal(Literal),
+}
+
+/// Ground RDF 1.1 term (no variables, no blank nodes; used in `VALUES` and `DELETE DATA`).
+@derive(Eq, Hash, Show)
+pub enum GroundTerm {
+    NamedNode(NamedNode),
+    Literal(Literal),
+}
+
+/// Union of IRI and variable (predicate or graph name in patterns).
+@derive(Eq, Hash, Show)
+pub enum NamedNodePattern {
+    NamedNode(NamedNode),
+    Variable(Variable),
+}
+
+/// Union of RDF term and variable (subject/object in triple patterns).
+@derive(Eq, Hash, Show)
+pub enum TermPattern {
+    NamedNode(NamedNode),
+    BlankNode(BlankNode),
+    Literal(Literal),
+    Variable(Variable),
+}
+
+/// Union of ground RDF term and variable (no blank nodes; used in `DELETE` templates).
+@derive(Eq, Hash, Show)
+pub enum GroundTermPattern {
+    NamedNode(NamedNode),
+    Literal(Literal),
+    Variable(Variable),
+}
+
+/// Concrete graph name (`DEFAULT` or a named graph IRI).
+@derive(Eq, Hash, Show)
+pub enum GraphName {
+    NamedNode(NamedNode),
+    DefaultGraph,
+}
+
+/// Graph name in a quad pattern (`DEFAULT`, named graph IRI, or variable).
+@derive(Eq, Hash, Show)
+pub enum GraphNamePattern {
+    NamedNode(NamedNode),
+    DefaultGraph,
+    Variable(Variable),
+}
+
+/// Target graph selector for `CLEAR` / `DROP` update operations.
+@derive(Eq, Hash, Show)
+pub enum GraphTarget {
+    NamedNode(NamedNode),
+    DefaultGraph,
+    NamedGraphs,
+    AllGraphs,
+}
+
+/// A SPARQL triple pattern (`subject predicate object`).
+@derive(Eq, Hash, Show)
+pub struct TriplePattern {
+    pub subject: TermPattern,
+    pub predicate: NamedNodePattern,
+    pub object: TermPattern,
+}
+
+/// Construct a `TriplePattern`.
+@inline(always)
+pub fn TriplePattern.new(
+    move subject: TermPattern,
+    move predicate: NamedNodePattern,
+    move object: TermPattern,
+) -> TriplePattern {
+    TriplePattern { subject, predicate, object }
+}
+
+/// A concrete RDF quad (`INSERT DATA`).
+@derive(Eq, Hash, Show)
+pub struct Quad {
+    pub subject: NamedOrBlankNode,
+    pub predicate: NamedNode,
+    pub object: Term,
+    pub graph_name: GraphName,
+}
+
+/// A ground RDF quad without blank nodes (`DELETE DATA`).
+@derive(Eq, Hash, Show)
+pub struct GroundQuad {
+    pub subject: NamedNode,
+    pub predicate: NamedNode,
+    pub object: GroundTerm,
+    pub graph_name: GraphName,
+}
+
+/// A SPARQL quad pattern (variables and blank nodes allowed; `INSERT` template).
+@derive(Eq, Hash, Show)
+pub struct QuadPattern {
+    pub subject: TermPattern,
+    pub predicate: NamedNodePattern,
+    pub object: TermPattern,
+    pub graph_name: GraphNamePattern,
+}
+
+/// A SPARQL ground quad pattern (variables allowed, blank nodes forbidden; `DELETE` template).
+@derive(Eq, Hash, Show)
+pub struct GroundQuadPattern {
+    pub subject: GroundTermPattern,
+    pub predicate: NamedNodePattern,
+    pub object: GroundTermPattern,
+    pub graph_name: GraphNamePattern,
+}
+
+/// SPARQL query dataset specification (`FROM` / `FROM NAMED` or `USING` / `USING NAMED`).
+@derive(Eq, Show)
+pub struct QueryDataset {
+    pub default_graphs: Vec<NamedNode>,
+    pub named_graphs: Option<Vec<NamedNode>>,
+}

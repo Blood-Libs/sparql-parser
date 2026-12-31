@@ -1,0 +1,1818 @@
+/// Canonical W3C SPARQL 1.1 and Jena SSE (SPARQL S-Expression) formatters.
+namespace sparql_parser
+
+priv const HEX_DIGITS: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+]
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            let out: str = ""
+            let raw: [u8] = b.view_of()
+            let n: u64 = raw.len()
+            let i: u64 = 0u64
+            while i < n {
+                let c: u8 = raw[i]
+                if c < 0x80u8 {
+                    out.push_byte(c)
+                } else {
+                    out.push("?")
+                }
+                i += 1u64
+            }
+            out
+        },
+    }
+}
+
+/// Append an escaped double-quoted SPARQL string literal into `out`.
+priv fn fmt_quoted_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5Cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x0Au8 {
+            out.push_str("\\n")
+        } else if b == 0x0Du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_DIGITS[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push_byte(HEX_DIGITS[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn fmt_named_node(mut out: std.bytes.Bytes, n: NamedNode) {
+    out.push_byte(0x3Cu8)
+    out.push_str(n.iri)
+    out.push_byte(0x3Eu8)
+}
+
+priv fn fmt_blank_node(mut out: std.bytes.Bytes, b: BlankNode) {
+    out.push_str("_:")
+    out.push_str(b.id)
+}
+
+priv fn fmt_variable(mut out: std.bytes.Bytes, v: Variable) {
+    out.push_byte(0x3Fu8)
+    out.push_str(v.name)
+}
+
+priv fn fmt_literal(mut out: std.bytes.Bytes, l: Literal) {
+    match l {
+        .Simple { value } => fmt_quoted_str(mut out, value),
+        .LanguageTagged { value, language } => {
+            fmt_quoted_str(mut out, value)
+            out.push_byte(0x40u8)
+            out.push_str(language)
+        },
+        .Typed { value, datatype } => {
+            fmt_quoted_str(mut out, value)
+            out.push_str("^^")
+            fmt_named_node(mut out, datatype)
+        },
+    }
+}
+
+priv fn fmt_named_or_blank(mut out: std.bytes.Bytes, t: NamedOrBlankNode) {
+    match t {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .BlankNode(b) => fmt_blank_node(mut out, b),
+    }
+}
+
+priv fn fmt_term(mut out: std.bytes.Bytes, t: Term) {
+    match t {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .BlankNode(b) => fmt_blank_node(mut out, b),
+        .Literal(l) => fmt_literal(mut out, l),
+    }
+}
+
+priv fn fmt_ground_term(mut out: std.bytes.Bytes, t: GroundTerm) {
+    match t {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Literal(l) => fmt_literal(mut out, l),
+    }
+}
+
+priv fn fmt_named_node_pattern(mut out: std.bytes.Bytes, n: NamedNodePattern) {
+    match n {
+        .NamedNode(iri) => fmt_named_node(mut out, iri),
+        .Variable(v) => fmt_variable(mut out, v),
+    }
+}
+
+priv fn fmt_term_pattern(mut out: std.bytes.Bytes, t: TermPattern) {
+    match t {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .BlankNode(b) => fmt_blank_node(mut out, b),
+        .Literal(l) => fmt_literal(mut out, l),
+        .Variable(v) => fmt_variable(mut out, v),
+    }
+}
+
+priv fn fmt_ground_term_pattern(mut out: std.bytes.Bytes, t: GroundTermPattern) {
+    match t {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Literal(l) => fmt_literal(mut out, l),
+        .Variable(v) => fmt_variable(mut out, v),
+    }
+}
+
+priv fn fmt_graph_name(mut out: std.bytes.Bytes, gn: GraphName) {
+    match gn {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .DefaultGraph => out.push_str("DEFAULT"),
+    }
+}
+
+priv fn fmt_graph_name_pattern(mut out: std.bytes.Bytes, gn: GraphNamePattern) {
+    match gn {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .DefaultGraph => out.push_str("DEFAULT"),
+        .Variable(v) => fmt_variable(mut out, v),
+    }
+}
+
+priv fn fmt_graph_target(mut out: std.bytes.Bytes, gt: GraphTarget) {
+    match gt {
+        .NamedNode(n) => {
+            out.push_str("GRAPH ")
+            fmt_named_node(mut out, n)
+        },
+        .DefaultGraph => out.push_str("DEFAULT"),
+        .NamedGraphs => out.push_str("NAMED"),
+        .AllGraphs => out.push_str("ALL"),
+    }
+}
+
+priv fn fmt_triple_pattern(mut out: std.bytes.Bytes, tp: TriplePattern) {
+    fmt_term_pattern(mut out, tp.subject)
+    out.push_byte(0x20u8)
+    fmt_named_node_pattern(mut out, tp.predicate)
+    out.push_byte(0x20u8)
+    fmt_term_pattern(mut out, tp.object)
+}
+
+priv fn fmt_dataset(mut out: std.bytes.Bytes, ds: QueryDataset) {
+    for g in ds.default_graphs {
+        out.push_str(" FROM ")
+        fmt_named_node(mut out, g)
+    }
+    if ds.named_graphs is .Some(named) {
+        for g in named {
+            out.push_str(" FROM NAMED ")
+            fmt_named_node(mut out, g)
+        }
+    }
+}
+
+priv fn fmt_path(mut out: std.bytes.Bytes, path: PropertyPathExpression) {
+    match path {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Reverse(p) => {
+            out.push_str("^(")
+            fmt_path(mut out, p.view())
+            out.push_byte(0x29u8)
+        },
+        .Sequence { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_path(mut out, left.view())
+            out.push_str(" / ")
+            fmt_path(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Alternative { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_path(mut out, left.view())
+            out.push_str(" | ")
+            fmt_path(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .ZeroOrMore(p) => {
+            out.push_byte(0x28u8)
+            fmt_path(mut out, p.view())
+            out.push_str(")*")
+        },
+        .OneOrMore(p) => {
+            out.push_byte(0x28u8)
+            fmt_path(mut out, p.view())
+            out.push_str(")+")
+        },
+        .ZeroOrOne(p) => {
+            out.push_byte(0x28u8)
+            fmt_path(mut out, p.view())
+            out.push_str(")?")
+        },
+        .NegatedPropertySet(items) => {
+            out.push_str("!(")
+            let n: u64 = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 {
+                    out.push_str(" | ")
+                }
+                fmt_named_node(mut out, items[i])
+                i += 1u64
+            }
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+priv fn fmt_function_name(mut out: std.bytes.Bytes, f: Function) {
+    match f {
+        .Str => out.push_str("STR"),
+        .Lang => out.push_str("LANG"),
+        .LangMatches => out.push_str("LANGMATCHES"),
+        .Datatype => out.push_str("DATATYPE"),
+        .Iri => out.push_str("IRI"),
+        .BNode => out.push_str("BNODE"),
+        .Rand => out.push_str("RAND"),
+        .Abs => out.push_str("ABS"),
+        .Ceil => out.push_str("CEIL"),
+        .Floor => out.push_str("FLOOR"),
+        .Round => out.push_str("ROUND"),
+        .Concat => out.push_str("CONCAT"),
+        .SubStr => out.push_str("SUBSTR"),
+        .StrLen => out.push_str("STRLEN"),
+        .Replace => out.push_str("REPLACE"),
+        .UCase => out.push_str("UCASE"),
+        .LCase => out.push_str("LCASE"),
+        .EncodeForUri => out.push_str("ENCODE_FOR_URI"),
+        .Contains => out.push_str("CONTAINS"),
+        .StrStarts => out.push_str("STRSTARTS"),
+        .StrEnds => out.push_str("STRENDS"),
+        .StrBefore => out.push_str("STRBEFORE"),
+        .StrAfter => out.push_str("STRAFTER"),
+        .Year => out.push_str("YEAR"),
+        .Month => out.push_str("MONTH"),
+        .Day => out.push_str("DAY"),
+        .Hours => out.push_str("HOURS"),
+        .Minutes => out.push_str("MINUTES"),
+        .Seconds => out.push_str("SECONDS"),
+        .Timezone => out.push_str("TIMEZONE"),
+        .Tz => out.push_str("TZ"),
+        .Now => out.push_str("NOW"),
+        .Uuid => out.push_str("UUID"),
+        .StrUuid => out.push_str("STRUUID"),
+        .Md5 => out.push_str("MD5"),
+        .Sha1 => out.push_str("SHA1"),
+        .Sha256 => out.push_str("SHA256"),
+        .Sha384 => out.push_str("SHA384"),
+        .Sha512 => out.push_str("SHA512"),
+        .StrLang => out.push_str("STRLANG"),
+        .StrDt => out.push_str("STRDT"),
+        .IsIri => out.push_str("isIRI"),
+        .IsBlank => out.push_str("isBLANK"),
+        .IsLiteral => out.push_str("isLITERAL"),
+        .IsNumeric => out.push_str("isNUMERIC"),
+        .Regex => out.push_str("REGEX"),
+        .Custom(iri) => fmt_named_node(mut out, iri),
+    }
+}
+
+priv fn fmt_arg_list(mut out: std.bytes.Bytes, args: Vec<Expression>) {
+    out.push_byte(0x28u8)
+    let n: u64 = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        fmt_expr(mut out, args[i])
+        i += 1u64
+    }
+    out.push_byte(0x29u8)
+}
+
+priv fn fmt_expr(mut out: std.bytes.Bytes, expr: Expression) {
+    match expr {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Literal(l) => fmt_literal(mut out, l),
+        .Variable(v) => fmt_variable(mut out, v),
+        .Or { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" || ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .And { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" && ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Equal { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" = ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .SameTerm { left, right } => {
+            out.push_str("sameTerm(")
+            fmt_expr(mut out, left.view())
+            out.push_str(", ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Greater { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" > ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .GreaterOrEqual { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" >= ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Less { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" < ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .LessOrEqual { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" <= ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .In { expr: inner, list } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, inner.view())
+            out.push_str(" IN ")
+            fmt_arg_list(mut out, list)
+            out.push_byte(0x29u8)
+        },
+        .Add { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" + ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Subtract { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" - ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Multiply { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" * ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Divide { left, right } => {
+            out.push_byte(0x28u8)
+            fmt_expr(mut out, left.view())
+            out.push_str(" / ")
+            fmt_expr(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .UnaryPlus(e) => {
+            out.push_str("+(")
+            fmt_expr(mut out, e.view())
+            out.push_byte(0x29u8)
+        },
+        .UnaryMinus(e) => {
+            out.push_str("-(")
+            fmt_expr(mut out, e.view())
+            out.push_byte(0x29u8)
+        },
+        .Not(e) => {
+            match e.view() {
+                .Exists(gp) => {
+                    out.push_str("NOT EXISTS { ")
+                    fmt_graph_pattern(mut out, gp.view())
+                    out.push_str(" }")
+                },
+                .Equal { left, right } => {
+                    out.push_byte(0x28u8)
+                    fmt_expr(mut out, left.view())
+                    out.push_str(" != ")
+                    fmt_expr(mut out, right.view())
+                    out.push_byte(0x29u8)
+                },
+                .In { expr: inner, list } => {
+                    out.push_byte(0x28u8)
+                    fmt_expr(mut out, inner.view())
+                    out.push_str(" NOT IN ")
+                    fmt_arg_list(mut out, list)
+                    out.push_byte(0x29u8)
+                },
+                other => {
+                    out.push_str("!(")
+                    fmt_expr(mut out, other)
+                    out.push_byte(0x29u8)
+                },
+            }
+        },
+        .Exists(gp) => {
+            out.push_str("EXISTS { ")
+            fmt_graph_pattern(mut out, gp.view())
+            out.push_str(" }")
+        },
+        .Bound(v) => {
+            out.push_str("BOUND(")
+            fmt_variable(mut out, v)
+            out.push_byte(0x29u8)
+        },
+        .If { cond, then_expr, else_expr } => {
+            out.push_str("IF(")
+            fmt_expr(mut out, cond.view())
+            out.push_str(", ")
+            fmt_expr(mut out, then_expr.view())
+            out.push_str(", ")
+            fmt_expr(mut out, else_expr.view())
+            out.push_byte(0x29u8)
+        },
+        .Coalesce(args) => {
+            out.push_str("COALESCE")
+            fmt_arg_list(mut out, args)
+        },
+        .FunctionCall { function, args } => {
+            fmt_function_name(mut out, function)
+            fmt_arg_list(mut out, args)
+        },
+    }
+}
+
+priv fn fmt_aggregate(mut out: std.bytes.Bytes, agg: AggregateExpression) {
+    match agg {
+        .CountSolutions { distinct } => {
+            if distinct {
+                out.push_str("COUNT(DISTINCT *)")
+            } else {
+                out.push_str("COUNT(*)")
+            }
+        },
+        .FunctionCall { name, expr, distinct } => {
+            match name {
+                .Count => out.push_str("COUNT"),
+                .Sum => out.push_str("SUM"),
+                .Avg => out.push_str("AVG"),
+                .Min => out.push_str("MIN"),
+                .Max => out.push_str("MAX"),
+                .GroupConcat { .. } => out.push_str("GROUP_CONCAT"),
+                .Sample => out.push_str("SAMPLE"),
+                .Custom(iri) => fmt_named_node(mut out, iri),
+            }
+            out.push_byte(0x28u8)
+            if distinct {
+                out.push_str("DISTINCT ")
+            }
+            fmt_expr(mut out, expr)
+            if name is .GroupConcat { separator: .Some(sep) } {
+                out.push_str("; SEPARATOR = ")
+                fmt_quoted_str(mut out, sep)
+            }
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+priv fn fmt_order_expr(mut out: std.bytes.Bytes, ord: OrderExpression) {
+    match ord {
+        .Asc(e) => {
+            out.push_str("ASC(")
+            fmt_expr(mut out, e)
+            out.push_byte(0x29u8)
+        },
+        .Desc(e) => {
+            out.push_str("DESC(")
+            fmt_expr(mut out, e)
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+priv fn fmt_maybe_braced(mut out: std.bytes.Bytes, gp: GraphPattern) {
+    if gp is .Filter { .. } {
+        out.push_str("{ ")
+        fmt_graph_pattern(mut out, gp)
+        out.push_str(" }")
+    } else {
+        fmt_graph_pattern(mut out, gp)
+    }
+}
+
+priv fn fmt_graph_pattern(mut out: std.bytes.Bytes, gp: GraphPattern) {
+    match gp {
+        .Bgp { patterns } => {
+            let n: u64 = patterns.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 {
+                    out.push_byte(0x20u8)
+                }
+                fmt_triple_pattern(mut out, patterns[i])
+                out.push_str(" .")
+                i += 1u64
+            }
+        },
+        .Path { subject, path, object } => {
+            fmt_term_pattern(mut out, subject)
+            out.push_byte(0x20u8)
+            fmt_path(mut out, path)
+            out.push_byte(0x20u8)
+            fmt_term_pattern(mut out, object)
+            out.push_str(" .")
+        },
+        .Join { left, right } => {
+            fmt_maybe_braced(mut out, left.view())
+            out.push_byte(0x20u8)
+            let need_brace: bool = match right.view() {
+                .LeftJoin { .. } | .Minus { .. } | .Extend { .. } | .Filter { .. } => true,
+                _ => false,
+            }
+            if need_brace {
+                out.push_str("{ ")
+                fmt_graph_pattern(mut out, right.view())
+                out.push_str(" }")
+            } else {
+                fmt_graph_pattern(mut out, right.view())
+            }
+        },
+        .LeftJoin { left, right, expression } => {
+            fmt_maybe_braced(mut out, left.view())
+            out.push_str(" OPTIONAL { ")
+            fmt_maybe_braced(mut out, right.view())
+            if expression is .Some(expr) {
+                out.push_str(" FILTER(")
+                fmt_expr(mut out, expr)
+                out.push_byte(0x29u8)
+            }
+            out.push_str(" }")
+        },
+        .Filter { expr, inner } => {
+            fmt_maybe_braced(mut out, inner.view())
+            out.push_str(" FILTER(")
+            fmt_expr(mut out, expr)
+            out.push_byte(0x29u8)
+        },
+        .Union { left, right } => {
+            out.push_str("{ ")
+            fmt_graph_pattern(mut out, left.view())
+            out.push_str(" } UNION { ")
+            fmt_graph_pattern(mut out, right.view())
+            out.push_str(" }")
+        },
+        .Graph { name, inner } => {
+            out.push_str("GRAPH ")
+            fmt_named_node_pattern(mut out, name)
+            out.push_str(" { ")
+            fmt_graph_pattern(mut out, inner.view())
+            out.push_str(" }")
+        },
+        .Extend { inner, variable, expression } => {
+            fmt_maybe_braced(mut out, inner.view())
+            out.push_str(" BIND(")
+            fmt_expr(mut out, expression)
+            out.push_str(" AS ")
+            fmt_variable(mut out, variable)
+            out.push_byte(0x29u8)
+        },
+        .Minus { left, right } => {
+            fmt_maybe_braced(mut out, left.view())
+            out.push_str(" MINUS { ")
+            fmt_graph_pattern(mut out, right.view())
+            out.push_str(" }")
+        },
+        .Service { name, inner, silent } => {
+            if silent {
+                out.push_str("SERVICE SILENT ")
+            } else {
+                out.push_str("SERVICE ")
+            }
+            fmt_named_node_pattern(mut out, name)
+            out.push_str(" { ")
+            fmt_graph_pattern(mut out, inner.view())
+            out.push_str(" }")
+        },
+        .Values { variables, bindings } => {
+            out.push_str("VALUES ( ")
+            for v in variables {
+                fmt_variable(mut out, v)
+                out.push_byte(0x20u8)
+            }
+            out.push_str(") { ")
+            for row in bindings {
+                out.push_str("( ")
+                for cell in row {
+                    match cell {
+                        .Some(gt) => fmt_ground_term(mut out, gt),
+                        .None => out.push_str("UNDEF"),
+                    }
+                    out.push_byte(0x20u8)
+                }
+                out.push_str(") ")
+            }
+            out.push_byte(0x7Du8)
+        },
+        .Group { inner, variables, aggregates } => {
+            out.push_str("{ SELECT")
+            for ab in aggregates {
+                out.push_str(" (")
+                fmt_aggregate(mut out, ab.aggregate)
+                out.push_str(" AS ")
+                fmt_variable(mut out, ab.variable)
+                out.push_byte(0x29u8)
+            }
+            for v in variables {
+                out.push_byte(0x20u8)
+                fmt_variable(mut out, v)
+            }
+            out.push_str(" WHERE { ")
+            fmt_graph_pattern(mut out, inner.view())
+            out.push_str(" }")
+            if !variables.is_empty() {
+                out.push_str(" GROUP BY")
+                for v in variables {
+                    out.push_byte(0x20u8)
+                    fmt_variable(mut out, v)
+                }
+            }
+            out.push_str(" }")
+        },
+        other => {
+            out.push_str("{ ")
+            fmt_root_select(mut out, other, .None)
+            out.push_str(" }")
+        },
+    }
+}
+
+priv fn expr_mentions_var(expr: Expression, target: str) -> bool {
+    match expr {
+        .Variable(v) => v.name == target,
+        .Bound(v) => v.name == target,
+        .NamedNode(_) | .Literal(_) => false,
+        .UnaryPlus(e) | .UnaryMinus(e) | .Not(e) => expr_mentions_var(e.view(), target),
+        .Or { left, right } | .And { left, right } | .Equal { left, right }
+        | .SameTerm { left, right } | .Greater { left, right } | .GreaterOrEqual { left, right }
+        | .Less { left, right } | .LessOrEqual { left, right }
+        | .Add { left, right } | .Subtract { left, right }
+        | .Multiply { left, right } | .Divide { left, right } => {
+            expr_mentions_var(left.view(), target) || expr_mentions_var(right.view(), target)
+        },
+        .In { expr: inner, list } => {
+            if expr_mentions_var(inner.view(), target) { return true }
+            for e in list { if expr_mentions_var(e, target) { return true } }
+            false
+        },
+        .If { cond, then_expr, else_expr } => {
+            expr_mentions_var(cond.view(), target)
+                || expr_mentions_var(then_expr.view(), target)
+                || expr_mentions_var(else_expr.view(), target)
+        },
+        .Coalesce(args) | .FunctionCall { args, .. } => {
+            for e in args { if expr_mentions_var(e, target) { return true } }
+            false
+        },
+        .Exists(gp) => pattern_has_in_scope_var(gp.view(), target),
+    }
+}
+
+priv struct ProjItem {
+    variable: Variable,
+    expr: Option<Expression>,
+    agg: Option<AggregateExpression>,
+}
+
+priv struct SelectHeader {
+    distinct: bool,
+    reduced: bool,
+    has_slice: bool,
+    start: u64,
+    length: Option<u64>,
+    has_project: bool,
+    proj_items: Vec<ProjItem>,
+    order: Option<Vec<OrderExpression>>,
+    group_vars: Vec<Variable>,
+}
+
+priv fn fmt_root_select_peel(
+    mut out: std.bytes.Bytes,
+    cur: GraphPattern,
+    dataset: Option<QueryDataset>,
+    mut hdr: SelectHeader,
+) {
+    match cur {
+        .Slice { inner, start, length } if !hdr.has_slice => {
+            hdr.has_slice = true
+            hdr.start = start
+            hdr.length = length
+            fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+            return
+        },
+        .Distinct { inner } if !hdr.distinct && !hdr.reduced => {
+            hdr.distinct = true
+            fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+            return
+        },
+        .Reduced { inner } if !hdr.distinct && !hdr.reduced => {
+            hdr.reduced = true
+            fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+            return
+        },
+        .Project { inner, variables } if !hdr.has_project => {
+            hdr.has_project = true
+            for v in variables {
+                hdr.proj_items.push(ProjItem { variable: v.clone(), expr: .None, agg: .None })
+            }
+            fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+            return
+        },
+        .OrderBy { inner, expression } if hdr.order is .None => {
+            hdr.order = .Some(expression.clone())
+            fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+            return
+        },
+        .Extend { inner, variable, expression } if hdr.has_project => {
+            let found_idx: Option<u64> = .None
+            let n: u64 = hdr.proj_items.len()
+            let idx: u64 = 0u64
+            while idx < n {
+                if hdr.proj_items[idx].variable.name == variable.name && hdr.proj_items[idx].expr is .None {
+                    found_idx = .Some(idx)
+                    break
+                }
+                idx += 1u64
+            }
+            if found_idx is .Some(pi) {
+                let used_later: bool = false
+                let j: u64 = 0u64
+                while j < n {
+                    if hdr.proj_items[j].expr is .Some(pe) && expr_mentions_var(pe, variable.name) {
+                        used_later = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !used_later {
+                    hdr.proj_items[pi].expr = .Some(expression.clone())
+                    fmt_root_select_peel(mut out, inner.view(), dataset, mut hdr)
+                    return
+                }
+            }
+        },
+        .Group { inner, variables, aggregates } if hdr.has_project && hdr.order is .None => {
+            let can_inline: bool = true
+            for ab in aggregates {
+                for item in hdr.proj_items {
+                    if item.expr is .Some(pe) {
+                        if pe is .Variable(_) {
+                            // direct variable alias ok
+                        } else if expr_mentions_var(pe, ab.variable.name) {
+                            can_inline = false
+                        }
+                    }
+                }
+            }
+            if can_inline {
+                let n: u64 = hdr.proj_items.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let target_name: str = if hdr.proj_items[i].expr is .Some(pe) {
+                        if pe is .Variable(pv) { pv.name.clone() } else { "" }
+                    } else {
+                        hdr.proj_items[i].variable.name.clone()
+                    }
+                    if !target_name.is_empty() {
+                        for ab in aggregates {
+                            if ab.variable.name == target_name {
+                                hdr.proj_items[i].expr = .None
+                                hdr.proj_items[i].agg = .Some(ab.aggregate.clone())
+                                break
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+                for gv in variables {
+                    hdr.group_vars.push(gv.clone())
+                }
+                fmt_root_select_emit(mut out, inner.view(), dataset, hdr)
+                return
+            }
+        },
+        _ => (),
+    }
+    fmt_root_select_emit(mut out, cur, dataset, hdr)
+}
+
+priv fn fmt_root_select_emit(
+    mut out: std.bytes.Bytes,
+    body: GraphPattern,
+    dataset: Option<QueryDataset>,
+    hdr: SelectHeader,
+) {
+    out.push_str("SELECT")
+    if hdr.distinct {
+        out.push_str(" DISTINCT")
+    } else if hdr.reduced {
+        out.push_str(" REDUCED")
+    }
+    if !hdr.has_project || hdr.proj_items.is_empty() {
+        out.push_str(" *")
+    } else {
+        for item in hdr.proj_items {
+            if item.agg is .Some(ag) {
+                out.push_str(" (")
+                fmt_aggregate(mut out, ag)
+                out.push_str(" AS ")
+                fmt_variable(mut out, item.variable)
+                out.push_byte(0x29u8)
+            } else if item.expr is .Some(ex) {
+                out.push_str(" (")
+                fmt_expr(mut out, ex)
+                out.push_str(" AS ")
+                fmt_variable(mut out, item.variable)
+                out.push_byte(0x29u8)
+            } else {
+                out.push_byte(0x20u8)
+                fmt_variable(mut out, item.variable)
+            }
+        }
+    }
+    if dataset is .Some(ds) {
+        fmt_dataset(mut out, ds)
+    }
+    out.push_str(" WHERE { ")
+    fmt_graph_pattern(mut out, body)
+    out.push_str(" }")
+    if !hdr.group_vars.is_empty() {
+        out.push_str(" GROUP BY")
+        for gv in hdr.group_vars {
+            out.push_byte(0x20u8)
+            fmt_variable(mut out, gv)
+        }
+    }
+    if hdr.order is .Some(ords) {
+        out.push_str(" ORDER BY")
+        for o in ords {
+            out.push_byte(0x20u8)
+            fmt_order_expr(mut out, o)
+        }
+    }
+    if hdr.start > 0u64 {
+        out.push_str(" OFFSET ")
+        out.push_u64(hdr.start)
+    }
+    if hdr.length is .Some(lim) {
+        out.push_str(" LIMIT ")
+        out.push_u64(lim)
+    }
+}
+
+priv fn fmt_root_select(mut out: std.bytes.Bytes, root: GraphPattern, dataset: Option<QueryDataset>) {
+    let hdr: SelectHeader = SelectHeader {
+        distinct: false,
+        reduced: false,
+        has_slice: false,
+        start: 0u64,
+        length: .None,
+        has_project: false,
+        proj_items: [],
+        order: .None,
+        group_vars: [],
+    }
+    fmt_root_select_peel(mut out, root, dataset, mut hdr)
+}
+
+priv fn fmt_describe_peel(
+    mut out: std.bytes.Bytes,
+    cur: GraphPattern,
+    dataset: Option<QueryDataset>,
+    has_slice: bool,
+    start: u64,
+    length: Option<u64>,
+    has_proj: bool,
+    mut proj_vars: Vec<Variable>,
+    mut order: Option<Vec<OrderExpression>>,
+    mut const_iris: Vec<(str, NamedNode)>,
+) {
+    if !has_slice && cur is .Slice { inner, start: s, length: l } {
+        fmt_describe_peel(mut out, inner.view(), dataset, true, s, l, has_proj, mut proj_vars, mut order, mut const_iris)
+        return
+    }
+    if !has_proj && cur is .Project { inner, variables } {
+        for v in variables { proj_vars.push(v.clone()) }
+        fmt_describe_peel(mut out, inner.view(), dataset, has_slice, start, length, true, mut proj_vars, mut order, mut const_iris)
+        return
+    }
+    if order is .None && cur is .OrderBy { inner, expression } {
+        order = .Some(expression.clone())
+        fmt_describe_peel(mut out, inner.view(), dataset, has_slice, start, length, has_proj, mut proj_vars, mut order, mut const_iris)
+        return
+    }
+    if cur is .Extend { inner, variable, expression } {
+        if expression is .NamedNode(iri) {
+            const_iris.push((variable.name.clone(), iri.clone()))
+            fmt_describe_peel(mut out, inner.view(), dataset, has_slice, start, length, has_proj, mut proj_vars, mut order, mut const_iris)
+            return
+        }
+    }
+    out.push_str("DESCRIBE")
+    if !has_proj || proj_vars.is_empty() {
+        out.push_str(" *")
+    } else {
+        for v in proj_vars {
+            let matched_iri: Option<NamedNode> = .None
+            for pair in const_iris {
+                if pair.0 == v.name {
+                    matched_iri = .Some(pair.1.clone())
+                    break
+                }
+            }
+            out.push_byte(0x20u8)
+            match matched_iri {
+                .Some(iri) => fmt_named_node(mut out, iri),
+                .None => fmt_variable(mut out, v),
+            }
+        }
+    }
+    if dataset is .Some(ds) {
+        fmt_dataset(mut out, ds)
+    }
+    out.push_str(" WHERE { ")
+    fmt_graph_pattern(mut out, cur)
+    out.push_str(" }")
+    if order is .Some(ords) {
+        out.push_str(" ORDER BY")
+        for o in ords {
+            out.push_byte(0x20u8)
+            fmt_order_expr(mut out, o)
+        }
+    }
+    if start > 0u64 {
+        out.push_str(" OFFSET ")
+        out.push_u64(start)
+    }
+    if length is .Some(lim) {
+        out.push_str(" LIMIT ")
+        out.push_u64(lim)
+    }
+}
+
+priv fn fmt_where_modifiers_peel(
+    mut out: std.bytes.Bytes,
+    cur: GraphPattern,
+    has_slice: bool,
+    start: u64,
+    length: Option<u64>,
+    has_proj: bool,
+    mut order: Option<Vec<OrderExpression>>,
+) {
+    if !has_slice && cur is .Slice { inner, start: s, length: l } {
+        fmt_where_modifiers_peel(mut out, inner.view(), true, s, l, has_proj, mut order)
+        return
+    }
+    if !has_proj && cur is .Project { inner, .. } {
+        fmt_where_modifiers_peel(mut out, inner.view(), has_slice, start, length, true, mut order)
+        return
+    }
+    if order is .None && cur is .OrderBy { inner, expression } {
+        order = .Some(expression.clone())
+        fmt_where_modifiers_peel(mut out, inner.view(), has_slice, start, length, has_proj, mut order)
+        return
+    }
+    out.push_str(" WHERE { ")
+    fmt_graph_pattern(mut out, cur)
+    out.push_str(" }")
+    if order is .Some(ords) {
+        out.push_str(" ORDER BY")
+        for o in ords {
+            out.push_byte(0x20u8)
+            fmt_order_expr(mut out, o)
+        }
+    }
+    if start > 0u64 {
+        out.push_str(" OFFSET ")
+        out.push_u64(start)
+    }
+    if length is .Some(lim) {
+        out.push_str(" LIMIT ")
+        out.push_u64(lim)
+    }
+}
+
+priv fn fmt_where_modifiers(mut out: std.bytes.Bytes, pattern: GraphPattern) {
+    let order: Option<Vec<OrderExpression>> = .None
+    fmt_where_modifiers_peel(mut out, pattern, false, 0u64, .None, false, mut order)
+}
+
+/// Format a `Query` into canonical, re-parseable W3C SPARQL 1.1 syntax.
+pub fn Query.to_sparql(q: Query) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    match q {
+        .Select { dataset, pattern, base_iri } => {
+            if base_iri is .Some(b) {
+                out.push_str("BASE <")
+                out.push_str(b)
+                out.push_str(">\n")
+            }
+            fmt_root_select(mut out, pattern, dataset)
+        },
+        .Construct { template, dataset, pattern, base_iri } => {
+            if base_iri is .Some(b) {
+                out.push_str("BASE <")
+                out.push_str(b)
+                out.push_str(">\n")
+            }
+            out.push_str("CONSTRUCT { ")
+            for tp in template {
+                fmt_triple_pattern(mut out, tp)
+                out.push_str(" . ")
+            }
+            out.push_byte(0x7Du8)
+            if dataset is .Some(ds) {
+                fmt_dataset(mut out, ds)
+            }
+            fmt_where_modifiers(mut out, pattern)
+        },
+        .Describe { dataset, pattern, base_iri } => {
+            if base_iri is .Some(b) {
+                out.push_str("BASE <")
+                out.push_str(b)
+                out.push_str(">\n")
+            }
+            let proj_vars: Vec<Variable> = []
+            let order: Option<Vec<OrderExpression>> = .None
+            let const_iris: Vec<(str, NamedNode)> = []
+            fmt_describe_peel(mut out, pattern, dataset, false, 0u64, .None, false, mut proj_vars, mut order, mut const_iris)
+        },
+        .Ask { dataset, pattern, base_iri } => {
+            if base_iri is .Some(b) {
+                out.push_str("BASE <")
+                out.push_str(b)
+                out.push_str(">\n")
+            }
+            out.push_str("ASK")
+            if dataset is .Some(ds) {
+                fmt_dataset(mut out, ds)
+            }
+            fmt_where_modifiers(mut out, pattern)
+        },
+    }
+    bytes_to_str_lossless(out)
+}
+
+
+/// Format a single `UpdateOperation` into canonical W3C SPARQL 1.1 Update syntax.
+priv fn fmt_update_op(mut out: std.bytes.Bytes, op: UpdateOperation) {
+    match op {
+        .InsertData { data } => {
+            out.push_str("INSERT DATA {\n")
+            for q in data {
+                if q.graph_name == .DefaultGraph {
+                    out.push_str("  ")
+                    fmt_named_or_blank(mut out, q.subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, q.predicate)
+                    out.push_byte(0x20u8)
+                    fmt_term(mut out, q.object)
+                    out.push_str(" .\n")
+                } else {
+                    out.push_str("  GRAPH ")
+                    fmt_graph_name(mut out, q.graph_name)
+                    out.push_str(" { ")
+                    fmt_named_or_blank(mut out, q.subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, q.predicate)
+                    out.push_byte(0x20u8)
+                    fmt_term(mut out, q.object)
+                    out.push_str(" . }\n")
+                }
+            }
+            out.push_byte(0x7Du8)
+        },
+        .DeleteData { data } => {
+            out.push_str("DELETE DATA {\n")
+            for q in data {
+                if q.graph_name == .DefaultGraph {
+                    out.push_str("  ")
+                    fmt_named_node(mut out, q.subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, q.predicate)
+                    out.push_byte(0x20u8)
+                    fmt_ground_term(mut out, q.object)
+                    out.push_str(" .\n")
+                } else {
+                    out.push_str("  GRAPH ")
+                    fmt_graph_name(mut out, q.graph_name)
+                    out.push_str(" { ")
+                    fmt_named_node(mut out, q.subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, q.predicate)
+                    out.push_byte(0x20u8)
+                    fmt_ground_term(mut out, q.object)
+                    out.push_str(" . }\n")
+                }
+            }
+            out.push_byte(0x7Du8)
+        },
+        .DeleteInsert { delete, insert, using, pattern } => {
+            let emitted_with: bool = false
+            if using is .Some(ds) {
+                if ds.named_graphs is .None && ds.default_graphs.len() == 1u64 {
+                    out.push_str("WITH ")
+                    fmt_named_node(mut out, ds.default_graphs[0u64])
+                    out.push_byte(0x0Au8)
+                    emitted_with = true
+                }
+            }
+            if !delete.is_empty() {
+                out.push_str("DELETE {\n")
+                for q in delete {
+                    if q.graph_name == .DefaultGraph {
+                        out.push_str("  ")
+                        fmt_ground_term_pattern(mut out, q.subject)
+                        out.push_byte(0x20u8)
+                        fmt_named_node_pattern(mut out, q.predicate)
+                        out.push_byte(0x20u8)
+                        fmt_ground_term_pattern(mut out, q.object)
+                        out.push_str(" .\n")
+                    } else {
+                        out.push_str("  GRAPH ")
+                        fmt_graph_name_pattern(mut out, q.graph_name)
+                        out.push_str(" { ")
+                        fmt_ground_term_pattern(mut out, q.subject)
+                        out.push_byte(0x20u8)
+                        fmt_named_node_pattern(mut out, q.predicate)
+                        out.push_byte(0x20u8)
+                        fmt_ground_term_pattern(mut out, q.object)
+                        out.push_str(" . }\n")
+                    }
+                }
+                out.push_str("}\n")
+            }
+            if !insert.is_empty() || delete.is_empty() {
+                out.push_str("INSERT {\n")
+                for q in insert {
+                    if q.graph_name == .DefaultGraph {
+                        out.push_str("  ")
+                        fmt_term_pattern(mut out, q.subject)
+                        out.push_byte(0x20u8)
+                        fmt_named_node_pattern(mut out, q.predicate)
+                        out.push_byte(0x20u8)
+                        fmt_term_pattern(mut out, q.object)
+                        out.push_str(" .\n")
+                    } else {
+                        out.push_str("  GRAPH ")
+                        fmt_graph_name_pattern(mut out, q.graph_name)
+                        out.push_str(" { ")
+                        fmt_term_pattern(mut out, q.subject)
+                        out.push_byte(0x20u8)
+                        fmt_named_node_pattern(mut out, q.predicate)
+                        out.push_byte(0x20u8)
+                        fmt_term_pattern(mut out, q.object)
+                        out.push_str(" . }\n")
+                    }
+                }
+                out.push_str("}\n")
+            }
+            if !emitted_with && using is .Some(ds) {
+                for g in ds.default_graphs {
+                    out.push_str("USING ")
+                    fmt_named_node(mut out, g)
+                    out.push_byte(0x0Au8)
+                }
+                if ds.named_graphs is .Some(named) {
+                    for g in named {
+                        out.push_str("USING NAMED ")
+                        fmt_named_node(mut out, g)
+                        out.push_byte(0x0Au8)
+                    }
+                }
+            }
+            out.push_str("WHERE { ")
+            fmt_graph_pattern(mut out, pattern.view())
+            out.push_str(" }")
+        },
+        .Load { silent, source, destination } => {
+            out.push_str("LOAD ")
+            if silent { out.push_str("SILENT ") }
+            fmt_named_node(mut out, source)
+            if destination != .DefaultGraph {
+                out.push_str(" INTO GRAPH ")
+                fmt_graph_name(mut out, destination)
+            }
+        },
+        .Clear { silent, graph } => {
+            out.push_str("CLEAR ")
+            if silent { out.push_str("SILENT ") }
+            fmt_graph_target(mut out, graph)
+        },
+        .Create { silent, graph } => {
+            out.push_str("CREATE ")
+            if silent { out.push_str("SILENT ") }
+            out.push_str("GRAPH ")
+            fmt_named_node(mut out, graph)
+        },
+        .Drop { silent, graph } => {
+            out.push_str("DROP ")
+            if silent { out.push_str("SILENT ") }
+            fmt_graph_target(mut out, graph)
+        },
+        .Add { silent, source, destination } => {
+            out.push_str("ADD ")
+            if silent { out.push_str("SILENT ") }
+            fmt_graph_name(mut out, source)
+            out.push_str(" TO ")
+            fmt_graph_name(mut out, destination)
+        },
+        .Move { silent, source, destination } => {
+            out.push_str("MOVE ")
+            if silent { out.push_str("SILENT ") }
+            fmt_graph_name(mut out, source)
+            out.push_str(" TO ")
+            fmt_graph_name(mut out, destination)
+        },
+        .Copy { silent, source, destination } => {
+            out.push_str("COPY ")
+            if silent { out.push_str("SILENT ") }
+            fmt_graph_name(mut out, source)
+            out.push_str(" TO ")
+            fmt_graph_name(mut out, destination)
+        },
+    }
+}
+
+/// Format an `Update` into canonical, re-parseable W3C SPARQL 1.1 Update syntax.
+pub fn Update.to_sparql(u: Update) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if u.base_iri is .Some(b) {
+        out.push_str("BASE <")
+        out.push_str(b)
+        out.push_str(">\n")
+    }
+    let n: u64 = u.operations.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_str(" ;\n")
+        }
+        fmt_update_op(mut out, u.operations[i])
+        i += 1u64
+    }
+    if n > 0u64 {
+        out.push_str(" ;")
+    }
+    bytes_to_str_lossless(out)
+}
+
+
+/// Format a `GraphPattern` into canonical SPARQL 1.1 syntax.
+pub fn GraphPattern.to_sparql(gp: GraphPattern) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    fmt_graph_pattern(mut out, gp)
+    bytes_to_str_lossless(out)
+}
+
+
+/// Format an `Expression` into canonical SPARQL 1.1 syntax.
+pub fn Expression.to_sparql(expr: Expression) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    fmt_expr(mut out, expr)
+    bytes_to_str_lossless(out)
+}
+
+
+/// Format a `PropertyPathExpression` into canonical SPARQL 1.1 syntax.
+pub fn PropertyPathExpression.to_sparql(path: PropertyPathExpression) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    fmt_path(mut out, path)
+    bytes_to_str_lossless(out)
+}
+
+
+// --- Jena SSE (SPARQL S-Expression) Algebra Formatter ---
+
+priv fn fmt_sse_path(mut out: std.bytes.Bytes, path: PropertyPathExpression) {
+    match path {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Reverse(p) => {
+            out.push_str("(reverse ")
+            fmt_sse_path(mut out, p.view())
+            out.push_byte(0x29u8)
+        },
+        .Sequence { left, right } => {
+            out.push_str("(seq ")
+            fmt_sse_path(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_path(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Alternative { left, right } => {
+            out.push_str("(alt ")
+            fmt_sse_path(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_path(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .ZeroOrMore(p) => {
+            out.push_str("(path* ")
+            fmt_sse_path(mut out, p.view())
+            out.push_byte(0x29u8)
+        },
+        .OneOrMore(p) => {
+            out.push_str("(path+ ")
+            fmt_sse_path(mut out, p.view())
+            out.push_byte(0x29u8)
+        },
+        .ZeroOrOne(p) => {
+            out.push_str("(path? ")
+            fmt_sse_path(mut out, p.view())
+            out.push_byte(0x29u8)
+        },
+        .NegatedPropertySet(items) => {
+            out.push_str("(notoneof")
+            for n in items {
+                out.push_byte(0x20u8)
+                fmt_named_node(mut out, n)
+            }
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+priv fn fmt_sse_bin_expr(mut out: std.bytes.Bytes, op: str, left: Expression, right: Expression) {
+    out.push_byte(0x28u8)
+    out.push_str(op)
+    out.push_byte(0x20u8)
+    fmt_sse_expr(mut out, left)
+    out.push_byte(0x20u8)
+    fmt_sse_expr(mut out, right)
+    out.push_byte(0x29u8)
+}
+
+priv fn fmt_sse_expr(mut out: std.bytes.Bytes, expr: Expression) {
+    match expr {
+        .NamedNode(n) => fmt_named_node(mut out, n),
+        .Literal(l) => fmt_literal(mut out, l),
+        .Variable(v) => fmt_variable(mut out, v),
+        .Or { left, right } => fmt_sse_bin_expr(mut out, "||", left.view(), right.view()),
+        .And { left, right } => fmt_sse_bin_expr(mut out, "&&", left.view(), right.view()),
+        .Equal { left, right } => fmt_sse_bin_expr(mut out, "=", left.view(), right.view()),
+        .SameTerm { left, right } => fmt_sse_bin_expr(mut out, "sameTerm", left.view(), right.view()),
+        .Greater { left, right } => fmt_sse_bin_expr(mut out, ">", left.view(), right.view()),
+        .GreaterOrEqual { left, right } => fmt_sse_bin_expr(mut out, ">=", left.view(), right.view()),
+        .Less { left, right } => fmt_sse_bin_expr(mut out, "<", left.view(), right.view()),
+        .LessOrEqual { left, right } => fmt_sse_bin_expr(mut out, "<=", left.view(), right.view()),
+        .Add { left, right } => fmt_sse_bin_expr(mut out, "+", left.view(), right.view()),
+        .Subtract { left, right } => fmt_sse_bin_expr(mut out, "-", left.view(), right.view()),
+        .Multiply { left, right } => fmt_sse_bin_expr(mut out, "*", left.view(), right.view()),
+        .Divide { left, right } => fmt_sse_bin_expr(mut out, "/", left.view(), right.view()),
+        .UnaryPlus(e) => {
+            out.push_str("(+ ")
+            fmt_sse_expr(mut out, e.view())
+            out.push_byte(0x29u8)
+        },
+        .UnaryMinus(e) => {
+            out.push_str("(- ")
+            fmt_sse_expr(mut out, e.view())
+            out.push_byte(0x29u8)
+        },
+        .Not(e) => {
+            out.push_str("(! ")
+            fmt_sse_expr(mut out, e.view())
+            out.push_byte(0x29u8)
+        },
+        .In { expr: inner, list } => {
+            out.push_str("(in ")
+            fmt_sse_expr(mut out, inner.view())
+            for item in list {
+                out.push_byte(0x20u8)
+                fmt_sse_expr(mut out, item)
+            }
+            out.push_byte(0x29u8)
+        },
+        .Exists(gp) => {
+            out.push_str("(exists ")
+            fmt_sse_pattern(mut out, gp.view())
+            out.push_byte(0x29u8)
+        },
+        .Bound(v) => {
+            out.push_str("(bound ")
+            fmt_variable(mut out, v)
+            out.push_byte(0x29u8)
+        },
+        .If { cond, then_expr, else_expr } => {
+            out.push_str("(if ")
+            fmt_sse_expr(mut out, cond.view())
+            out.push_byte(0x20u8)
+            fmt_sse_expr(mut out, then_expr.view())
+            out.push_byte(0x20u8)
+            fmt_sse_expr(mut out, else_expr.view())
+            out.push_byte(0x29u8)
+        },
+        .Coalesce(args) => {
+            out.push_str("(coalesce")
+            for a in args {
+                out.push_byte(0x20u8)
+                fmt_sse_expr(mut out, a)
+            }
+            out.push_byte(0x29u8)
+        },
+        .FunctionCall { function, args } => {
+            out.push_byte(0x28u8)
+            fmt_function_name(mut out, function)
+            for a in args {
+                out.push_byte(0x20u8)
+                fmt_sse_expr(mut out, a)
+            }
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+priv fn fmt_sse_pattern(mut out: std.bytes.Bytes, gp: GraphPattern) {
+    match gp {
+        .Bgp { patterns } => {
+            out.push_str("(bgp")
+            for tp in patterns {
+                out.push_str(" (triple ")
+                fmt_triple_pattern(mut out, tp)
+                out.push_byte(0x29u8)
+            }
+            out.push_byte(0x29u8)
+        },
+        .Path { subject, path, object } => {
+            out.push_str("(path ")
+            fmt_term_pattern(mut out, subject)
+            out.push_byte(0x20u8)
+            fmt_sse_path(mut out, path)
+            out.push_byte(0x20u8)
+            fmt_term_pattern(mut out, object)
+            out.push_byte(0x29u8)
+        },
+        .Join { left, right } => {
+            out.push_str("(join ")
+            fmt_sse_pattern(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .LeftJoin { left, right, expression } => {
+            out.push_str("(leftjoin ")
+            fmt_sse_pattern(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, right.view())
+            if expression is .Some(e) {
+                out.push_byte(0x20u8)
+                fmt_sse_expr(mut out, e)
+            }
+            out.push_byte(0x29u8)
+        },
+        .Filter { expr, inner } => {
+            out.push_str("(filter ")
+            fmt_sse_expr(mut out, expr)
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Union { left, right } => {
+            out.push_str("(union ")
+            fmt_sse_pattern(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Graph { name, inner } => {
+            out.push_str("(graph ")
+            fmt_named_node_pattern(mut out, name)
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Extend { inner, variable, expression } => {
+            out.push_str("(extend ((")
+            fmt_variable(mut out, variable)
+            out.push_byte(0x20u8)
+            fmt_sse_expr(mut out, expression)
+            out.push_str(")) ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Minus { left, right } => {
+            out.push_str("(minus ")
+            fmt_sse_pattern(mut out, left.view())
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, right.view())
+            out.push_byte(0x29u8)
+        },
+        .Service { name, inner, silent } => {
+            out.push_str("(service ")
+            if silent { out.push_str("silent ") }
+            fmt_named_node_pattern(mut out, name)
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Values { variables, bindings } => {
+            out.push_str("(table (vars")
+            for v in variables {
+                out.push_byte(0x20u8)
+                fmt_variable(mut out, v)
+            }
+            out.push_byte(0x29u8)
+            for row in bindings {
+                out.push_str(" (row")
+                let n: u64 = row.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if row[i] is .Some(gt) {
+                        out.push_str(" (")
+                        fmt_variable(mut out, variables[i])
+                        out.push_byte(0x20u8)
+                        fmt_ground_term(mut out, gt)
+                        out.push_byte(0x29u8)
+                    }
+                    i += 1u64
+                }
+                out.push_byte(0x29u8)
+            }
+            out.push_byte(0x29u8)
+        },
+        .OrderBy { inner, expression } => {
+            out.push_str("(order (")
+            let n: u64 = expression.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(0x20u8) }
+                match expression[i] {
+                    .Asc(e) => { out.push_str("(asc "); fmt_sse_expr(mut out, e); out.push_byte(0x29u8) },
+                    .Desc(e) => { out.push_str("(desc "); fmt_sse_expr(mut out, e); out.push_byte(0x29u8) },
+                }
+                i += 1u64
+            }
+            out.push_str(") ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Project { inner, variables } => {
+            out.push_str("(project (")
+            let n: u64 = variables.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(0x20u8) }
+                fmt_variable(mut out, variables[i])
+                i += 1u64
+            }
+            out.push_str(") ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Distinct { inner } => {
+            out.push_str("(distinct ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Reduced { inner } => {
+            out.push_str("(reduced ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Slice { inner, start, length } => {
+            out.push_str("(slice ")
+            out.push_u64(start)
+            out.push_byte(0x20u8)
+            match length {
+                .Some(l) => out.push_u64(l),
+                .None => out.push_byte(0x5Fu8),
+            }
+            out.push_byte(0x20u8)
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+        .Group { inner, variables, aggregates } => {
+            out.push_str("(group (")
+            let nv: u64 = variables.len()
+            let i: u64 = 0u64
+            while i < nv {
+                if i > 0u64 { out.push_byte(0x20u8) }
+                fmt_variable(mut out, variables[i])
+                i += 1u64
+            }
+            out.push_str(") (")
+            let na: u64 = aggregates.len()
+            let j: u64 = 0u64
+            while j < na {
+                if j > 0u64 { out.push_byte(0x20u8) }
+                out.push_byte(0x28u8)
+                fmt_aggregate(mut out, aggregates[j].aggregate)
+                out.push_byte(0x20u8)
+                fmt_variable(mut out, aggregates[j].variable)
+                out.push_byte(0x29u8)
+                j += 1u64
+            }
+            out.push_str(") ")
+            fmt_sse_pattern(mut out, inner.view())
+            out.push_byte(0x29u8)
+        },
+    }
+}
+
+/// Format a `Query` using Jena SPARQL S-Expression (SSE) algebra syntax.
+pub fn Query.to_sse(q: Query) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    match q {
+        .Select { pattern, base_iri, .. } => {
+            if base_iri is .Some(b) {
+                out.push_str("(base <")
+                out.push_str(b)
+                out.push_str("> ")
+                fmt_sse_pattern(mut out, pattern)
+                out.push_byte(0x29u8)
+            } else {
+                fmt_sse_pattern(mut out, pattern)
+            }
+        },
+        .Construct { template, pattern, base_iri, .. } => {
+            if base_iri is .Some(b) {
+                out.push_str("(base <")
+                out.push_str(b)
+                out.push_str("> ")
+            }
+            out.push_str("(construct (")
+            let n: u64 = template.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(0x20u8) }
+                out.push_str("(triple ")
+                fmt_triple_pattern(mut out, template[i])
+                out.push_byte(0x29u8)
+                i += 1u64
+            }
+            out.push_str(") ")
+            fmt_sse_pattern(mut out, pattern)
+            out.push_byte(0x29u8)
+            if base_iri.is_some() { out.push_byte(0x29u8) }
+        },
+        .Describe { pattern, base_iri, .. } => {
+            if base_iri is .Some(b) {
+                out.push_str("(base <")
+                out.push_str(b)
+                out.push_str("> ")
+            }
+            out.push_str("(describe ")
+            fmt_sse_pattern(mut out, pattern)
+            out.push_byte(0x29u8)
+            if base_iri.is_some() { out.push_byte(0x29u8) }
+        },
+        .Ask { pattern, base_iri, .. } => {
+            if base_iri is .Some(b) {
+                out.push_str("(base <")
+                out.push_str(b)
+                out.push_str("> ")
+            }
+            out.push_str("(ask ")
+            fmt_sse_pattern(mut out, pattern)
+            out.push_byte(0x29u8)
+            if base_iri.is_some() { out.push_byte(0x29u8) }
+        },
+    }
+    bytes_to_str_lossless(out)
+}
+
+/// Format an `Update` using Jena SPARQL S-Expression (SSE) syntax.
+pub fn Update.to_sse(u: Update) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if u.base_iri is .Some(b) {
+        out.push_str("(base <")
+        out.push_str(b)
+        out.push_str("> ")
+    }
+    out.push_str("(update")
+    for op in u.operations {
+        out.push_byte(0x20u8)
+        match op {
+            .Load { silent, source, destination } => {
+                out.push_str("(load ")
+                if silent { out.push_str("silent ") }
+                fmt_named_node(mut out, source)
+                out.push_byte(0x20u8)
+                fmt_graph_name(mut out, destination)
+                out.push_byte(0x29u8)
+            },
+            .Clear { silent, graph } => {
+                out.push_str("(clear ")
+                if silent { out.push_str("silent ") }
+                fmt_graph_target(mut out, graph)
+                out.push_byte(0x29u8)
+            },
+            .Create { silent, graph } => {
+                out.push_str("(create ")
+                if silent { out.push_str("silent ") }
+                fmt_named_node(mut out, graph)
+                out.push_byte(0x29u8)
+            },
+            .Drop { silent, graph } => {
+                out.push_str("(drop ")
+                if silent { out.push_str("silent ") }
+                fmt_graph_target(mut out, graph)
+                out.push_byte(0x29u8)
+            },
+            .Add { silent, source, destination } => {
+                out.push_str("(add ")
+                if silent { out.push_str("silent ") }
+                fmt_graph_name(mut out, source)
+                out.push_byte(0x20u8)
+                fmt_graph_name(mut out, destination)
+                out.push_byte(0x29u8)
+            },
+            .Move { silent, source, destination } => {
+                out.push_str("(move ")
+                if silent { out.push_str("silent ") }
+                fmt_graph_name(mut out, source)
+                out.push_byte(0x20u8)
+                fmt_graph_name(mut out, destination)
+                out.push_byte(0x29u8)
+            },
+            .Copy { silent, source, destination } => {
+                out.push_str("(copy ")
+                if silent { out.push_str("silent ") }
+                fmt_graph_name(mut out, source)
+                out.push_byte(0x20u8)
+                fmt_graph_name(mut out, destination)
+                out.push_byte(0x29u8)
+            },
+            .InsertData { data } => {
+                out.push_str("(insertData (")
+                let n: u64 = data.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if i > 0u64 { out.push_byte(0x20u8) }
+                    out.push_str("(triple ")
+                    fmt_named_or_blank(mut out, data[i].subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, data[i].predicate)
+                    out.push_byte(0x20u8)
+                    fmt_term(mut out, data[i].object)
+                    out.push_byte(0x29u8)
+                    i += 1u64
+                }
+                out.push_str("))")
+            },
+            .DeleteData { data } => {
+                out.push_str("(deleteData (")
+                let n: u64 = data.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if i > 0u64 { out.push_byte(0x20u8) }
+                    out.push_str("(triple ")
+                    fmt_named_node(mut out, data[i].subject)
+                    out.push_byte(0x20u8)
+                    fmt_named_node(mut out, data[i].predicate)
+                    out.push_byte(0x20u8)
+                    fmt_ground_term(mut out, data[i].object)
+                    out.push_byte(0x29u8)
+                    i += 1u64
+                }
+                out.push_str("))")
+            },
+            .DeleteInsert { pattern, .. } => {
+                out.push_str("(modify ")
+                fmt_sse_pattern(mut out, pattern.view())
+                out.push_byte(0x29u8)
+            },
+        }
+    }
+    out.push_byte(0x29u8)
+    if u.base_iri.is_some() { out.push_byte(0x29u8) }
+    bytes_to_str_lossless(out)
+}

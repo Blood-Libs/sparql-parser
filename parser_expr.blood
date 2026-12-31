@@ -1,0 +1,614 @@
+/// SPARQL 1.1 expression parser (Pratt / recursive-descent precedence), built-in functions,
+/// aggregates, and property path expression parser.
+namespace sparql_parser
+
+// --- Property Paths ---
+
+priv fn p_parse_path(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    p_enter_depth(mut p)?
+    let left: PropertyPathExpression = p_parse_path_sequence(mut p, src)?
+    while p.lex.tok_kind == .Pipe {
+        p_advance(mut p, src)?
+        let right: PropertyPathExpression = p_parse_path_sequence(mut p, src)?
+        left = .Alternative { left: Box.new(move left), right: Box.new(move right) }
+    }
+    p_leave_depth(mut p)
+    left
+}
+
+priv fn p_parse_path_sequence(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    let left: PropertyPathExpression = p_parse_path_elt_or_inverse(mut p, src)?
+    while p.lex.tok_kind == .Slash {
+        p_advance(mut p, src)?
+        let right: PropertyPathExpression = p_parse_path_elt_or_inverse(mut p, src)?
+        left = .Sequence { left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn p_parse_path_elt_or_inverse(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    if p.lex.tok_kind == .Caret {
+        p_advance(mut p, src)?
+        let inner: PropertyPathExpression = p_parse_path_elt(mut p, src)?
+        return .Reverse(Box.new(move inner))
+    }
+    p_parse_path_elt(mut p, src)?
+}
+
+priv fn p_parse_path_elt(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    let primary: PropertyPathExpression = p_parse_path_primary(mut p, src)?
+    if p.lex.tok_kind == .Question {
+        p_advance(mut p, src)?
+        return .ZeroOrOne(Box.new(move primary))
+    }
+    if p.lex.tok_kind == .Star {
+        p_advance(mut p, src)?
+        return .ZeroOrMore(Box.new(move primary))
+    }
+    if p.lex.tok_kind == .Plus {
+        p_advance(mut p, src)?
+        return .OneOrMore(Box.new(move primary))
+    }
+    primary
+}
+
+priv fn p_parse_path_primary(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    if p_at_iri(p) {
+        return .NamedNode(p_parse_iri(mut p, src)?)
+    }
+    if p_at_kw(p, .KwA) {
+        p_advance(mut p, src)?
+        return .NamedNode(nn_rdf_type())
+    }
+    if p.lex.tok_kind == .Bang {
+        p_advance(mut p, src)?
+        return p_parse_path_negated_property_set(mut p, src)?
+    }
+    if p.lex.tok_kind == .LParen {
+        p_advance(mut p, src)?
+        let inner: PropertyPathExpression = p_parse_path(mut p, src)?
+        p_expect_kind(mut p, src, .RParen, "')' after property path")?
+        return inner
+    }
+    if p.lex.tok_kind == .Eof {
+        fail .UnexpectedEof { at: p.lex.tok_pos, expected: "property path primary" }
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "property path primary" }
+}
+
+priv fn p_parse_path_one_in_set(mut p: Parser, src: [u8]) -> (bool, NamedNode) fails { SparqlError } {
+    let inverted: bool = false
+    if p.lex.tok_kind == .Caret {
+        inverted = true
+        p_advance(mut p, src)?
+    }
+    if p_at_kw(p, .KwA) {
+        p_advance(mut p, src)?
+        return (inverted, nn_rdf_type())
+    }
+    let iri: NamedNode = p_parse_iri(mut p, src)?
+    (inverted, iri)
+}
+
+priv fn p_parse_path_negated_property_set(mut p: Parser, src: [u8]) -> PropertyPathExpression fails { SparqlError } {
+    if p.lex.tok_kind == .LParen {
+        p_advance(mut p, src)?
+        let direct: Vec<NamedNode> = []
+        let inverse: Vec<NamedNode> = []
+        let first: (bool, NamedNode) = p_parse_path_one_in_set(mut p, src)?
+        if first.0 { inverse.push(move first.1) } else { direct.push(move first.1) }
+        while p.lex.tok_kind == .Pipe {
+            p_advance(mut p, src)?
+            let item: (bool, NamedNode) = p_parse_path_one_in_set(mut p, src)?
+            if item.0 { inverse.push(move item.1) } else { direct.push(move item.1) }
+        }
+        p_expect_kind(mut p, src, .RParen, "')' after negated property set")?
+        if inverse.is_empty() {
+            return .NegatedPropertySet(direct)
+        }
+        if direct.is_empty() {
+            return .Reverse(Box.new(.NegatedPropertySet(inverse)))
+        }
+        return .Alternative {
+            left: Box.new(.NegatedPropertySet(direct)),
+            right: Box.new(.Reverse(Box.new(.NegatedPropertySet(inverse)))),
+        }
+    }
+    let one: (bool, NamedNode) = p_parse_path_one_in_set(mut p, src)?
+    if one.0 {
+        .Reverse(Box.new(.NegatedPropertySet([one.1])))
+    } else {
+        .NegatedPropertySet([one.1])
+    }
+}
+
+// --- Expressions ---
+
+priv fn p_parse_expression(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    p_enter_depth(mut p)?
+    let left: Expression = p_parse_conditional_and(mut p, src)?
+    while p.lex.tok_kind == .OrOr {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_conditional_and(mut p, src)?
+        left = .Or { left: Box.new(move left), right: Box.new(move right) }
+    }
+    p_leave_depth(mut p)
+    left
+}
+
+priv fn p_parse_conditional_and(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let left: Expression = p_parse_relational(mut p, src)?
+    while p.lex.tok_kind == .AndAnd {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_relational(mut p, src)?
+        left = .And { left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn p_parse_relational(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let left: Expression = p_parse_additive(mut p, src)?
+    let k: TokenKind = p.lex.tok_kind
+    if k == .Eq {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .Equal { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if k == .BangEq {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .Not(Box.new(.Equal { left: Box.new(move left), right: Box.new(move right) }))
+    }
+    if k == .Lt {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .Less { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if k == .IriRef {
+        // Disambiguate tight `<` relational operator without spaces (e.g. `FILTER(?a<?b&&?c>?d)`).
+        let lt_after: u64 = p.lex.tok_pos + 1u64
+        p.lex.seek_and_advance(src, lt_after)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .Less { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if k == .LtEq {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .LessOrEqual { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if k == .Gt {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .Greater { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if k == .GtEq {
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_additive(mut p, src)?
+        return .GreaterOrEqual { left: Box.new(move left), right: Box.new(move right) }
+    }
+    if p_at_kw(p, .In) {
+        p_advance(mut p, src)?
+        let list: Vec<Expression> = p_parse_expression_list(mut p, src)?
+        return .In { expr: Box.new(move left), list }
+    }
+    if p_at_kw(p, .Not) {
+        let saved: LexerState = p.lex.save()
+        p_advance(mut p, src)?
+        if p_at_kw(p, .In) {
+            p_advance(mut p, src)?
+            let list: Vec<Expression> = p_parse_expression_list(mut p, src)?
+            return .Not(Box.new(.In { expr: Box.new(move left), list }))
+        }
+        p.lex.restore(saved)
+    }
+    left
+}
+
+priv fn p_parse_additive(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let left: Expression = p_parse_multiplicative(mut p, src)?
+    while p.lex.tok_kind == .Plus || p.lex.tok_kind == .Minus {
+        let is_add: bool = p.lex.tok_kind == .Plus
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_multiplicative(mut p, src)?
+        if is_add {
+            left = .Add { left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            left = .Subtract { left: Box.new(move left), right: Box.new(move right) }
+        }
+    }
+    left
+}
+
+priv fn p_parse_multiplicative(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let left: Expression = p_parse_unary(mut p, src)?
+    while p.lex.tok_kind == .Star || p.lex.tok_kind == .Slash {
+        let is_mul: bool = p.lex.tok_kind == .Star
+        p_advance(mut p, src)?
+        let right: Expression = p_parse_unary(mut p, src)?
+        if is_mul {
+            left = .Multiply { left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            left = .Divide { left: Box.new(move left), right: Box.new(move right) }
+        }
+    }
+    left
+}
+
+priv fn p_parse_unary(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    if p.lex.tok_kind == .Bang {
+        p_advance(mut p, src)?
+        let inner: Expression = p_parse_primary(mut p, src)?
+        return .Not(Box.new(move inner))
+    }
+    if p.lex.tok_kind == .Plus {
+        p_advance(mut p, src)?
+        let inner: Expression = p_parse_primary(mut p, src)?
+        return .UnaryPlus(Box.new(move inner))
+    }
+    if p.lex.tok_kind == .Minus {
+        p_advance(mut p, src)?
+        let inner: Expression = p_parse_primary(mut p, src)?
+        return .UnaryMinus(Box.new(move inner))
+    }
+    p_parse_primary(mut p, src)?
+}
+
+priv fn p_parse_primary(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let k: TokenKind = p.lex.tok_kind
+    if k == .LParen {
+        return p_parse_bracketted_expression(mut p, src)?
+    }
+    if k == .Var {
+        return .Variable(p_parse_var(mut p, src)?)
+    }
+    if p_at_iri(p) {
+        return p_parse_iri_or_function(mut p, src)?
+    }
+    if p_at_string(p) {
+        return .Literal(p_parse_rdf_literal(mut p, src)?)
+    }
+    if k == .Integer || k == .Decimal || k == .Double {
+        return .Literal(p_parse_unsigned_numeric_literal(mut p, src)?)
+    }
+    if k == .Word {
+        if p.lex.tok_kw == .KwTrue {
+            p_advance(mut p, src)?
+            return .Literal(Literal.typed("true", nn_xsd_boolean()))
+        }
+        if p.lex.tok_kw == .KwFalse {
+            p_advance(mut p, src)?
+            return .Literal(Literal.typed("false", nn_xsd_boolean()))
+        }
+        return p_parse_builtin_call(mut p, src)?
+    }
+    if k == .Eof {
+        fail .UnexpectedEof { at: p.lex.tok_pos, expected: "expression" }
+    }
+    fail .UnexpectedToken { at: p.lex.tok_pos, expected: "expression" }
+}
+
+priv fn p_parse_bracketted_expression(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let expr: Expression = p_parse_expression(mut p, src)?
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    expr
+}
+
+priv fn p_parse_iri_or_function(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    let iri: NamedNode = p_parse_iri(mut p, src)?
+    if p.lex.tok_kind != .LParen {
+        return .NamedNode(iri)
+    }
+    if p_is_custom_aggregate(p, iri.iri) {
+        p_advance(mut p, src)?
+        let distinct: bool = false
+        if p_at_kw(p, .Distinct) {
+            distinct = true
+            p_advance(mut p, src)?
+        }
+        let expr: Expression = p_parse_expression(mut p, src)?
+        p_expect_kind(mut p, src, .RParen, "')' after custom aggregate")?
+        let agg: AggregateExpression = .FunctionCall {
+            name: .Custom(iri),
+            expr,
+            distinct,
+        }
+        let v: Variable = p_register_aggregate(mut p, move agg, at)?
+        return .Variable(v)
+    }
+    let args: Vec<Expression> = p_parse_arg_list(mut p, src)?
+    .FunctionCall { function: .Custom(iri), args }
+}
+
+priv fn p_parse_function_call(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    let iri: NamedNode = p_parse_iri(mut p, src)?
+    if p_is_custom_aggregate(p, iri.iri) {
+        p_expect_kind(mut p, src, .LParen, "'('")?
+        let distinct: bool = false
+        if p_at_kw(p, .Distinct) {
+            distinct = true
+            p_advance(mut p, src)?
+        }
+        let expr: Expression = p_parse_expression(mut p, src)?
+        p_expect_kind(mut p, src, .RParen, "')' after custom aggregate")?
+        let agg: AggregateExpression = .FunctionCall {
+            name: .Custom(iri),
+            expr,
+            distinct,
+        }
+        let v: Variable = p_register_aggregate(mut p, move agg, at)?
+        return .Variable(v)
+    }
+    let args: Vec<Expression> = p_parse_arg_list(mut p, src)?
+    .FunctionCall { function: .Custom(iri), args }
+}
+
+priv fn p_parse_arg_list(mut p: Parser, src: [u8]) -> Vec<Expression> fails { SparqlError } {
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let args: Vec<Expression> = []
+    if p.lex.tok_kind == .RParen {
+        p_advance(mut p, src)?
+        return args
+    }
+    args.push(p_parse_expression(mut p, src)?)
+    while p.lex.tok_kind == .Comma {
+        p_advance(mut p, src)?
+        args.push(p_parse_expression(mut p, src)?)
+    }
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    args
+}
+
+priv fn p_parse_expression_list(mut p: Parser, src: [u8]) -> Vec<Expression> fails { SparqlError } {
+    p_parse_arg_list(mut p, src)?
+}
+
+priv fn p_parse_constraint(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    if p.lex.tok_kind == .LParen {
+        return p_parse_bracketted_expression(mut p, src)?
+    }
+    if p_at_iri(p) {
+        return p_parse_function_call(mut p, src)?
+    }
+    p_parse_builtin_call(mut p, src)?
+}
+
+priv fn p_parse_unary_builtin(mut p: Parser, src: [u8], move func: Function) -> Expression fails { SparqlError } {
+    p_advance(mut p, src)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let e: Expression = p_parse_expression(mut p, src)?
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    .FunctionCall { function: func, args: [e] }
+}
+
+priv fn p_parse_binary_builtin(mut p: Parser, src: [u8], move func: Function) -> Expression fails { SparqlError } {
+    p_advance(mut p, src)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let a: Expression = p_parse_expression(mut p, src)?
+    p_expect_kind(mut p, src, .Comma, "','")?
+    let b: Expression = p_parse_expression(mut p, src)?
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    .FunctionCall { function: func, args: [a, b] }
+}
+
+priv fn p_parse_nullary_builtin(mut p: Parser, src: [u8], move func: Function) -> Expression fails { SparqlError } {
+    p_advance(mut p, src)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    .FunctionCall { function: func, args: [] }
+}
+
+priv fn p_parse_aggregate_builtin(mut p: Parser, src: [u8], kw: Keyword, at: u64) -> Expression fails { SparqlError } {
+    p_advance(mut p, src)?
+    p_expect_kind(mut p, src, .LParen, "'('")?
+    let distinct: bool = false
+    if p_at_kw(p, .Distinct) {
+        distinct = true
+        p_advance(mut p, src)?
+    }
+    if kw == .Count && p.lex.tok_kind == .Star {
+        p_advance(mut p, src)?
+        p_expect_kind(mut p, src, .RParen, "')'")?
+        let v: Variable = p_register_aggregate(mut p, .CountSolutions { distinct }, at)?
+        return .Variable(v)
+    }
+    let expr: Expression = p_parse_expression(mut p, src)?
+    let agg_fn: AggregateFunction = match kw {
+        .Count => .Count,
+        .Sum => .Sum,
+        .Min => .Min,
+        .Max => .Max,
+        .Avg => .Avg,
+        .Sample => .Sample,
+        .GroupConcat => {
+            let sep: Option<str> = .None
+            if p.lex.tok_kind == .Semicolon {
+                p_advance(mut p, src)?
+                p_expect_kw(mut p, src, .Separator, "SEPARATOR")?
+                p_expect_kind(mut p, src, .Eq, "'='")?
+                sep = .Some(p_parse_string(mut p, src)?)
+            }
+            .GroupConcat { separator: sep }
+        },
+        _ => fail .UnexpectedToken { at, expected: "aggregate function" },
+    }
+    p_expect_kind(mut p, src, .RParen, "')'")?
+    let v: Variable = p_register_aggregate(mut p, .FunctionCall { name: agg_fn, expr, distinct }, at)?
+    .Variable(v)
+}
+
+priv fn p_parse_builtin_call(mut p: Parser, src: [u8]) -> Expression fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    if p.lex.tok_kind != .Word {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at, expected: "built-in call" }
+        }
+        fail .UnexpectedToken { at, expected: "built-in call" }
+    }
+    let kw: Keyword = p.lex.tok_kw
+    match kw {
+        .Count | .Sum | .Min | .Max | .Avg | .Sample | .GroupConcat => {
+            return p_parse_aggregate_builtin(mut p, src, kw, at)?
+        },
+        .Bound => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let v: Variable = p_parse_var(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .Bound(v)
+        },
+        .If => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let a: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let b: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let c: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .If { cond: Box.new(move a), then_expr: Box.new(move b), else_expr: Box.new(move c) }
+        },
+        .Coalesce => {
+            p_advance(mut p, src)?
+            let args: Vec<Expression> = p_parse_expression_list(mut p, src)?
+            return .Coalesce(args)
+        },
+        .SameTerm => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let a: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let b: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .SameTerm { left: Box.new(move a), right: Box.new(move b) }
+        },
+        .Exists => {
+            p_advance(mut p, src)?
+            let saved_agg: bool = p.allow_aggregates
+            p.allow_aggregates = false
+            let gp: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            p.allow_aggregates = saved_agg
+            return .Exists(Box.new(move gp))
+        },
+        .Not => {
+            p_advance(mut p, src)?
+            p_expect_kw(mut p, src, .Exists, "EXISTS")?
+            let saved_agg: bool = p.allow_aggregates
+            p.allow_aggregates = false
+            let gp: GraphPattern = p_parse_group_graph_pattern(mut p, src)?
+            p.allow_aggregates = saved_agg
+            return .Not(Box.new(.Exists(Box.new(move gp))))
+        },
+        .BNode => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            if p.lex.tok_kind == .RParen {
+                p_advance(mut p, src)?
+                return .FunctionCall { function: .BNode, args: [] }
+            }
+            let e: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .FunctionCall { function: .BNode, args: [e] }
+        },
+        .Concat => {
+            p_advance(mut p, src)?
+            let args: Vec<Expression> = p_parse_expression_list(mut p, src)?
+            return .FunctionCall { function: .Concat, args }
+        },
+        .SubStr => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let a: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let b: Expression = p_parse_expression(mut p, src)?
+            let args: Vec<Expression> = Vec.with_capacity(3u64)
+            args.push(move a)
+            args.push(move b)
+            if p.lex.tok_kind == .Comma {
+                p_advance(mut p, src)?
+                args.push(p_parse_expression(mut p, src)?)
+            }
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .FunctionCall { function: .SubStr, args }
+        },
+        .Regex => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let a: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let b: Expression = p_parse_expression(mut p, src)?
+            let args: Vec<Expression> = Vec.with_capacity(3u64)
+            args.push(move a)
+            args.push(move b)
+            if p.lex.tok_kind == .Comma {
+                p_advance(mut p, src)?
+                args.push(p_parse_expression(mut p, src)?)
+            }
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .FunctionCall { function: .Regex, args }
+        },
+        .Replace => {
+            p_advance(mut p, src)?
+            p_expect_kind(mut p, src, .LParen, "'('")?
+            let a: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let b: Expression = p_parse_expression(mut p, src)?
+            p_expect_kind(mut p, src, .Comma, "','")?
+            let c: Expression = p_parse_expression(mut p, src)?
+            let args: Vec<Expression> = Vec.with_capacity(4u64)
+            args.push(move a)
+            args.push(move b)
+            args.push(move c)
+            if p.lex.tok_kind == .Comma {
+                p_advance(mut p, src)?
+                args.push(p_parse_expression(mut p, src)?)
+            }
+            p_expect_kind(mut p, src, .RParen, "')'")?
+            return .FunctionCall { function: .Replace, args }
+        },
+        .Rand => p_parse_nullary_builtin(mut p, src, .Rand)?,
+        .Now => p_parse_nullary_builtin(mut p, src, .Now)?,
+        .Uuid => p_parse_nullary_builtin(mut p, src, .Uuid)?,
+        .StrUuid => p_parse_nullary_builtin(mut p, src, .StrUuid)?,
+        .Str => p_parse_unary_builtin(mut p, src, .Str)?,
+        .Lang => p_parse_unary_builtin(mut p, src, .Lang)?,
+        .Datatype => p_parse_unary_builtin(mut p, src, .Datatype)?,
+        .Iri | .Uri => p_parse_unary_builtin(mut p, src, .Iri)?,
+        .Abs => p_parse_unary_builtin(mut p, src, .Abs)?,
+        .Ceil => p_parse_unary_builtin(mut p, src, .Ceil)?,
+        .Floor => p_parse_unary_builtin(mut p, src, .Floor)?,
+        .Round => p_parse_unary_builtin(mut p, src, .Round)?,
+        .StrLen => p_parse_unary_builtin(mut p, src, .StrLen)?,
+        .UCase => p_parse_unary_builtin(mut p, src, .UCase)?,
+        .LCase => p_parse_unary_builtin(mut p, src, .LCase)?,
+        .EncodeForUri => p_parse_unary_builtin(mut p, src, .EncodeForUri)?,
+        .Year => p_parse_unary_builtin(mut p, src, .Year)?,
+        .Month => p_parse_unary_builtin(mut p, src, .Month)?,
+        .Day => p_parse_unary_builtin(mut p, src, .Day)?,
+        .Hours => p_parse_unary_builtin(mut p, src, .Hours)?,
+        .Minutes => p_parse_unary_builtin(mut p, src, .Minutes)?,
+        .Seconds => p_parse_unary_builtin(mut p, src, .Seconds)?,
+        .Timezone => p_parse_unary_builtin(mut p, src, .Timezone)?,
+        .Tz => p_parse_unary_builtin(mut p, src, .Tz)?,
+        .Md5 => p_parse_unary_builtin(mut p, src, .Md5)?,
+        .Sha1 => p_parse_unary_builtin(mut p, src, .Sha1)?,
+        .Sha256 => p_parse_unary_builtin(mut p, src, .Sha256)?,
+        .Sha384 => p_parse_unary_builtin(mut p, src, .Sha384)?,
+        .Sha512 => p_parse_unary_builtin(mut p, src, .Sha512)?,
+        .IsIri | .IsUri => p_parse_unary_builtin(mut p, src, .IsIri)?,
+        .IsBlank => p_parse_unary_builtin(mut p, src, .IsBlank)?,
+        .IsLiteral => p_parse_unary_builtin(mut p, src, .IsLiteral)?,
+        .IsNumeric => p_parse_unary_builtin(mut p, src, .IsNumeric)?,
+        .LangMatches => p_parse_binary_builtin(mut p, src, .LangMatches)?,
+        .Contains => p_parse_binary_builtin(mut p, src, .Contains)?,
+        .StrStarts => p_parse_binary_builtin(mut p, src, .StrStarts)?,
+        .StrEnds => p_parse_binary_builtin(mut p, src, .StrEnds)?,
+        .StrBefore => p_parse_binary_builtin(mut p, src, .StrBefore)?,
+        .StrAfter => p_parse_binary_builtin(mut p, src, .StrAfter)?,
+        .StrLang => p_parse_binary_builtin(mut p, src, .StrLang)?,
+        .StrDt => p_parse_binary_builtin(mut p, src, .StrDt)?,
+        _ => fail .UnexpectedToken { at, expected: "built-in function" },
+    }
+}

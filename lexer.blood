@@ -1,0 +1,1295 @@
+/// Zero-allocation streaming W3C SPARQL 1.1 lexer with 256-byte LUTs and length-dispatched keyword matching.
+namespace sparql_parser
+
+/// Bitmask flags for ASCII bytes in `LEX_CLASS`:
+/// - bit 0 (1): whitespace (` `, `\t`, `\r`, `\n`)
+/// - bit 1 (2): digit (`0-9`)
+/// - bit 2 (4): ASCII `PN_CHARS_BASE` (`A-Z`, `a-z`)
+/// - bit 3 (8): ASCII `PN_CHARS_U` (`A-Z`, `a-z`, `_`)
+/// - bit 4 (16): ASCII `PN_CHARS` (`A-Z`, `a-z`, `0-9`, `_`, `-`)
+/// - bit 5 (32): ASCII `VARNAME` (`A-Z`, `a-z`, `0-9`, `_`)
+/// - bit 6 (64): `PN_LOCAL_ESC` escapable punctuation
+priv const CLS_WS: u8 = 1u8
+priv const CLS_DIGIT: u8 = 2u8
+priv const CLS_ALPHA: u8 = 4u8
+priv const CLS_PN_U: u8 = 8u8
+priv const CLS_PN_CHAR: u8 = 16u8
+priv const CLS_VAR: u8 = 32u8
+priv const CLS_PN_ESC: u8 = 64u8
+
+priv const LEX_CLASS: [u8; 256] = [
+    // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    1u8, 64u8, 0u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 80u8, 64u8, 64u8,
+    // 0x30..0x3F: 0-9 : ; < = > ?
+    50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 0u8, 64u8, 0u8, 64u8, 0u8, 64u8,
+    // 0x40..0x4F: @ A-O
+    64u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8,
+    // 0x50..0x5F: P-Z [ \ ] ^ _
+    60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 0u8, 0u8, 0u8, 0u8, 120u8,
+    // 0x60..0x6F: ` a-o
+    0u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8,
+    // 0x70..0x7F: p-z { | } ~ DEL
+    60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 0u8, 0u8, 0u8, 64u8, 0u8,
+    // 0x80..0xFF (non-ASCII handled via UTF-8 decode)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// SPARQL 1.1 token discriminant.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Eof,
+    Word,
+    IriRef,
+    PNameNs,
+    PNameLn,
+    BlankNodeLabel,
+    Var,
+    String1,
+    String2,
+    StringLong1,
+    StringLong2,
+    Integer,
+    Decimal,
+    Double,
+    LangTag,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    Comma,
+    Semicolon,
+    CaretCaret,
+    OrOr,
+    AndAnd,
+    Pipe,
+    Caret,
+    BangEq,
+    LtEq,
+    GtEq,
+    Eq,
+    Lt,
+    Gt,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Bang,
+    Question,
+}
+
+/// All W3C SPARQL 1.1 keywords and built-in function identifiers, classified zero-alloc during lexing.
+@derive(Copy, Eq, Hash, Show)
+pub enum Keyword {
+    None,
+    // Case-sensitive tokens
+    KwA,
+    KwTrue,
+    KwFalse,
+    // Query & update clauses
+    Base,
+    Prefix,
+    Select,
+    Construct,
+    Describe,
+    Ask,
+    Distinct,
+    Reduced,
+    From,
+    Named,
+    Where,
+    Group,
+    By,
+    Having,
+    Order,
+    Asc,
+    Desc,
+    Limit,
+    Offset,
+    Values,
+    Undef,
+    Optional,
+    Union,
+    Minus,
+    Graph,
+    Service,
+    Silent,
+    Filter,
+    Bind,
+    As,
+    In,
+    Not,
+    Exists,
+    // Update keywords
+    Load,
+    Into,
+    Clear,
+    Drop,
+    Create,
+    Add,
+    Move,
+    Copy,
+    To,
+    Insert,
+    Delete,
+    Data,
+    With,
+    Using,
+    Default,
+    All,
+    // Aggregates
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Sample,
+    GroupConcat,
+    Separator,
+    // Built-in scalar functions
+    Bound,
+    If,
+    Coalesce,
+    SameTerm,
+    IsIri,
+    IsUri,
+    IsBlank,
+    IsLiteral,
+    IsNumeric,
+    Str,
+    Lang,
+    LangMatches,
+    Datatype,
+    Iri,
+    Uri,
+    BNode,
+    Rand,
+    Abs,
+    Ceil,
+    Floor,
+    Round,
+    Concat,
+    SubStr,
+    StrLen,
+    Replace,
+    UCase,
+    LCase,
+    EncodeForUri,
+    Contains,
+    StrStarts,
+    StrEnds,
+    StrBefore,
+    StrAfter,
+    Year,
+    Month,
+    Day,
+    Hours,
+    Minutes,
+    Seconds,
+    Timezone,
+    Tz,
+    Now,
+    Uuid,
+    StrUuid,
+    Md5,
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+    StrLang,
+    StrDt,
+    Regex,
+}
+
+/// Compare `src[start..end]` against lowercase ASCII literal `lit` case-insensitively (same length assumed).
+@inline(always)
+priv fn eq_ascii_ci(src: [u8], start: u64, lit: [u8]) -> bool {
+    let n: u64 = lit.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ASCII_LOWER[src[start + i].to_u64()] != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation length-dispatched SPARQL 1.1 keyword classifier.
+pub fn classify_keyword(src: [u8], start: u64, end: u64) -> Keyword {
+    let n: u64 = end - start
+    if n == 0u64 || n > 14u64 {
+        return .None
+    }
+    let b0: u8 = ASCII_LOWER[src[start].to_u64()]
+    if n == 1u64 {
+        if src[start] == 0x61u8 { return .KwA }
+        return .None
+    }
+    if n == 2u64 {
+        let b1: u8 = ASCII_LOWER[src[start + 1u64].to_u64()]
+        if b0 == 0x61u8 && b1 == 0x73u8 { return .As }
+        if b0 == 0x62u8 && b1 == 0x79u8 { return .By }
+        if b0 == 0x69u8 {
+            if b1 == 0x66u8 { return .If }
+            if b1 == 0x6Eu8 { return .In }
+        }
+        if b0 == 0x74u8 {
+            if b1 == 0x6Fu8 { return .To }
+            if b1 == 0x7Au8 { return .Tz }
+        }
+        return .None
+    }
+    if n == 3u64 {
+        if b0 == 0x61u8 {
+            if eq_ascii_ci(src, start, "ask") { return .Ask }
+            if eq_ascii_ci(src, start, "asc") { return .Asc }
+            if eq_ascii_ci(src, start, "add") { return .Add }
+            if eq_ascii_ci(src, start, "all") { return .All }
+            if eq_ascii_ci(src, start, "avg") { return .Avg }
+            if eq_ascii_ci(src, start, "abs") { return .Abs }
+        } else if b0 == 0x64u8 {
+            if eq_ascii_ci(src, start, "day") { return .Day }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "iri") { return .Iri }
+        } else if b0 == 0x6Du8 {
+            if eq_ascii_ci(src, start, "min") { return .Min }
+            if eq_ascii_ci(src, start, "max") { return .Max }
+            if eq_ascii_ci(src, start, "md5") { return .Md5 }
+        } else if b0 == 0x6Eu8 {
+            if eq_ascii_ci(src, start, "not") { return .Not }
+            if eq_ascii_ci(src, start, "now") { return .Now }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "str") { return .Str }
+            if eq_ascii_ci(src, start, "sum") { return .Sum }
+        } else if b0 == 0x75u8 {
+            if eq_ascii_ci(src, start, "uri") { return .Uri }
+        }
+        return .None
+    }
+    if n == 4u64 {
+        if b0 == 0x62u8 {
+            if eq_ascii_ci(src, start, "base") { return .Base }
+            if eq_ascii_ci(src, start, "bind") { return .Bind }
+        } else if b0 == 0x63u8 {
+            if eq_ascii_ci(src, start, "copy") { return .Copy }
+            if eq_ascii_ci(src, start, "ceil") { return .Ceil }
+        } else if b0 == 0x64u8 {
+            if eq_ascii_ci(src, start, "desc") { return .Desc }
+            if eq_ascii_ci(src, start, "drop") { return .Drop }
+            if eq_ascii_ci(src, start, "data") { return .Data }
+        } else if b0 == 0x66u8 {
+            if eq_ascii_ci(src, start, "from") { return .From }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "into") { return .Into }
+        } else if b0 == 0x6Cu8 {
+            if eq_ascii_ci(src, start, "load") { return .Load }
+            if eq_ascii_ci(src, start, "lang") { return .Lang }
+        } else if b0 == 0x6Du8 {
+            if eq_ascii_ci(src, start, "move") { return .Move }
+        } else if b0 == 0x72u8 {
+            if eq_ascii_ci(src, start, "rand") { return .Rand }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "sha1") { return .Sha1 }
+        } else if b0 == 0x74u8 {
+            // case-sensitive `true`
+            if src[start] == 0x74u8 && src[start + 1u64] == 0x72u8 && src[start + 2u64] == 0x75u8 && src[start + 3u64] == 0x65u8 {
+                return .KwTrue
+            }
+        } else if b0 == 0x75u8 {
+            if eq_ascii_ci(src, start, "uuid") { return .Uuid }
+        } else if b0 == 0x77u8 {
+            if eq_ascii_ci(src, start, "with") { return .With }
+        } else if b0 == 0x79u8 {
+            if eq_ascii_ci(src, start, "year") { return .Year }
+        }
+        return .None
+    }
+    if n == 5u64 {
+        if b0 == 0x62u8 {
+            if eq_ascii_ci(src, start, "bound") { return .Bound }
+            if eq_ascii_ci(src, start, "bnode") { return .BNode }
+        } else if b0 == 0x63u8 {
+            if eq_ascii_ci(src, start, "count") { return .Count }
+            if eq_ascii_ci(src, start, "clear") { return .Clear }
+        } else if b0 == 0x66u8 {
+            if src[start] == 0x66u8 && src[start + 1u64] == 0x61u8 && src[start + 2u64] == 0x6Cu8 && src[start + 3u64] == 0x73u8 && src[start + 4u64] == 0x65u8 {
+                return .KwFalse
+            }
+            if eq_ascii_ci(src, start, "floor") { return .Floor }
+        } else if b0 == 0x67u8 {
+            if eq_ascii_ci(src, start, "graph") { return .Graph }
+            if eq_ascii_ci(src, start, "group") { return .Group }
+        } else if b0 == 0x68u8 {
+            if eq_ascii_ci(src, start, "hours") { return .Hours }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "isiri") { return .IsIri }
+            if eq_ascii_ci(src, start, "isuri") { return .IsUri }
+        } else if b0 == 0x6Cu8 {
+            if eq_ascii_ci(src, start, "limit") { return .Limit }
+            if eq_ascii_ci(src, start, "lcase") { return .LCase }
+        } else if b0 == 0x6Du8 {
+            if eq_ascii_ci(src, start, "minus") { return .Minus }
+            if eq_ascii_ci(src, start, "month") { return .Month }
+        } else if b0 == 0x6Eu8 {
+            if eq_ascii_ci(src, start, "named") { return .Named }
+        } else if b0 == 0x6Fu8 {
+            if eq_ascii_ci(src, start, "order") { return .Order }
+        } else if b0 == 0x72u8 {
+            if eq_ascii_ci(src, start, "regex") { return .Regex }
+            if eq_ascii_ci(src, start, "round") { return .Round }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "strdt") { return .StrDt }
+        } else if b0 == 0x75u8 {
+            if eq_ascii_ci(src, start, "union") { return .Union }
+            if eq_ascii_ci(src, start, "undef") { return .Undef }
+            if eq_ascii_ci(src, start, "using") { return .Using }
+            if eq_ascii_ci(src, start, "ucase") { return .UCase }
+        } else if b0 == 0x77u8 {
+            if eq_ascii_ci(src, start, "where") { return .Where }
+        }
+        return .None
+    }
+    if n == 6u64 {
+        if b0 == 0x63u8 {
+            if eq_ascii_ci(src, start, "concat") { return .Concat }
+            if eq_ascii_ci(src, start, "create") { return .Create }
+        } else if b0 == 0x64u8 {
+            if eq_ascii_ci(src, start, "delete") { return .Delete }
+        } else if b0 == 0x65u8 {
+            if eq_ascii_ci(src, start, "exists") { return .Exists }
+        } else if b0 == 0x66u8 {
+            if eq_ascii_ci(src, start, "filter") { return .Filter }
+        } else if b0 == 0x68u8 {
+            if eq_ascii_ci(src, start, "having") { return .Having }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "insert") { return .Insert }
+        } else if b0 == 0x6Fu8 {
+            if eq_ascii_ci(src, start, "offset") { return .Offset }
+        } else if b0 == 0x70u8 {
+            if eq_ascii_ci(src, start, "prefix") { return .Prefix }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "select") { return .Select }
+            if eq_ascii_ci(src, start, "silent") { return .Silent }
+            if eq_ascii_ci(src, start, "sample") { return .Sample }
+            if eq_ascii_ci(src, start, "substr") { return .SubStr }
+            if eq_ascii_ci(src, start, "strlen") { return .StrLen }
+            if eq_ascii_ci(src, start, "sha256") { return .Sha256 }
+            if eq_ascii_ci(src, start, "sha384") { return .Sha384 }
+            if eq_ascii_ci(src, start, "sha512") { return .Sha512 }
+        } else if b0 == 0x76u8 {
+            if eq_ascii_ci(src, start, "values") { return .Values }
+        }
+        return .None
+    }
+    if n == 7u64 {
+        if b0 == 0x64u8 {
+            if eq_ascii_ci(src, start, "default") { return .Default }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "isblank") { return .IsBlank }
+        } else if b0 == 0x6Du8 {
+            if eq_ascii_ci(src, start, "minutes") { return .Minutes }
+        } else if b0 == 0x72u8 {
+            if eq_ascii_ci(src, start, "reduced") { return .Reduced }
+            if eq_ascii_ci(src, start, "replace") { return .Replace }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "service") { return .Service }
+            if eq_ascii_ci(src, start, "strends") { return .StrEnds }
+            if eq_ascii_ci(src, start, "strlang") { return .StrLang }
+            if eq_ascii_ci(src, start, "struuid") { return .StrUuid }
+            if eq_ascii_ci(src, start, "seconds") { return .Seconds }
+        }
+        return .None
+    }
+    if n == 8u64 {
+        if b0 == 0x63u8 {
+            if eq_ascii_ci(src, start, "coalesce") { return .Coalesce }
+            if eq_ascii_ci(src, start, "contains") { return .Contains }
+        } else if b0 == 0x64u8 {
+            if eq_ascii_ci(src, start, "distinct") { return .Distinct }
+            if eq_ascii_ci(src, start, "describe") { return .Describe }
+            if eq_ascii_ci(src, start, "datatype") { return .Datatype }
+        } else if b0 == 0x6Fu8 {
+            if eq_ascii_ci(src, start, "optional") { return .Optional }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "sameterm") { return .SameTerm }
+            if eq_ascii_ci(src, start, "strafter") { return .StrAfter }
+        } else if b0 == 0x74u8 {
+            if eq_ascii_ci(src, start, "timezone") { return .Timezone }
+        }
+        return .None
+    }
+    if n == 9u64 {
+        if b0 == 0x63u8 {
+            if eq_ascii_ci(src, start, "construct") { return .Construct }
+        } else if b0 == 0x69u8 {
+            if eq_ascii_ci(src, start, "isliteral") { return .IsLiteral }
+            if eq_ascii_ci(src, start, "isnumeric") { return .IsNumeric }
+        } else if b0 == 0x73u8 {
+            if eq_ascii_ci(src, start, "strstarts") { return .StrStarts }
+            if eq_ascii_ci(src, start, "strbefore") { return .StrBefore }
+            if eq_ascii_ci(src, start, "separator") { return .Separator }
+        }
+        return .None
+    }
+    if n == 11u64 {
+        if b0 == 0x6Cu8 && eq_ascii_ci(src, start, "langmatches") { return .LangMatches }
+        return .None
+    }
+    if n == 12u64 {
+        if b0 == 0x67u8 && eq_ascii_ci(src, start, "group_concat") { return .GroupConcat }
+        return .None
+    }
+    if n == 14u64 {
+        if b0 == 0x65u8 && eq_ascii_ci(src, start, "encode_for_uri") { return .EncodeForUri }
+        return .None
+    }
+    .None
+}
+
+/// Zero-allocation check whether `s` matches a SPARQL 1.1 keyword or built-in function name.
+pub fn is_sparql_keyword(s: str) -> bool {
+    let b: [u8] = s
+    classify_keyword(b, 0u64, b.len()) != .None
+}
+
+// --- Unicode PN_CHARS_BASE / PN_CHARS / VARNAME helpers (only called for non-ASCII >= 0x80) ---
+
+/// Decode one UTF-8 scalar value starting at `src[pos]`. Returns `(codepoint, byte_len)` or `(0, 0)` on invalid UTF-8.
+priv fn decode_utf8_at(src: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = src.len()
+    if pos >= n {
+        return (0u32, 0u64)
+    }
+    let b0: u8 = src[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 1u64 >= n { return (0u32, 0u64) }
+        let b1: u8 = src[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 2u64 >= n { return (0u32, 0u64) }
+        let b1: u8 = src[pos + 1u64]
+        let b2: u8 = src[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return (0u32, 0u64) }
+        return (cp, 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 3u64 >= n { return (0u32, 0u64) }
+        let b1: u8 = src[pos + 1u64]
+        let b2: u8 = src[pos + 2u64]
+        let b3: u8 = src[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return (0u32, 0u64)
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 { return (0u32, 0u64) }
+        return (cp, 4u64)
+    }
+    (0u32, 0u64)
+}
+
+priv fn is_unicode_pn_chars_base(cp: u32) -> bool {
+    (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x02FFu32)
+        || (cp >= 0x0370u32 && cp <= 0x037Du32)
+        || (cp >= 0x037Fu32 && cp <= 0x1FFFu32)
+        || (cp >= 0x200Cu32 && cp <= 0x200Du32)
+        || (cp >= 0x2070u32 && cp <= 0x218Fu32)
+        || (cp >= 0x2C00u32 && cp <= 0x2FEFu32)
+        || (cp >= 0x3001u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFDCFu32)
+        || (cp >= 0xFDF0u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0xEFFFFu32)
+}
+
+priv fn is_unicode_pn_char_extra(cp: u32) -> bool {
+    cp == 0x00B7u32
+        || (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x203Fu32 && cp <= 0x2040u32)
+}
+
+priv fn pn_chars_base_len_at(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() { return 0u64 }
+    let b: u8 = src[pos]
+    if b < 0x80u8 {
+        if (LEX_CLASS[b.to_u64()] & CLS_ALPHA) != 0u8 { 1u64 } else { 0u64 }
+    } else {
+        let dec: (u32, u64) = decode_utf8_at(src, pos)
+        if dec.1 > 0u64 && is_unicode_pn_chars_base(dec.0) { dec.1 } else { 0u64 }
+    }
+}
+
+priv fn pn_chars_u_len_at(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() { return 0u64 }
+    let b: u8 = src[pos]
+    if b < 0x80u8 {
+        if (LEX_CLASS[b.to_u64()] & CLS_PN_U) != 0u8 { 1u64 } else { 0u64 }
+    } else {
+        let dec: (u32, u64) = decode_utf8_at(src, pos)
+        if dec.1 > 0u64 && is_unicode_pn_chars_base(dec.0) { dec.1 } else { 0u64 }
+    }
+}
+
+priv fn pn_chars_len_at(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() { return 0u64 }
+    let b: u8 = src[pos]
+    if b < 0x80u8 {
+        if (LEX_CLASS[b.to_u64()] & CLS_PN_CHAR) != 0u8 { 1u64 } else { 0u64 }
+    } else {
+        let dec: (u32, u64) = decode_utf8_at(src, pos)
+        if dec.1 > 0u64 && (is_unicode_pn_chars_base(dec.0) || is_unicode_pn_char_extra(dec.0)) {
+            dec.1
+        } else {
+            0u64
+        }
+    }
+}
+
+priv fn varname_cont_len_at(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() { return 0u64 }
+    let b: u8 = src[pos]
+    if b < 0x80u8 {
+        if (LEX_CLASS[b.to_u64()] & CLS_VAR) != 0u8 { 1u64 } else { 0u64 }
+    } else {
+        let dec: (u32, u64) = decode_utf8_at(src, pos)
+        if dec.1 > 0u64 && (is_unicode_pn_chars_base(dec.0) || is_unicode_pn_char_extra(dec.0)) {
+            dec.1
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Length of a `PLX` (`%HH` or `\esc`) starting at `src[pos]`, or `0`.
+priv fn plx_len_at(src: [u8], pos: u64) -> u64 {
+    let n: u64 = src.len()
+    if pos >= n { return 0u64 }
+    let b: u8 = src[pos]
+    if b == 0x25u8 {
+        if pos + 2u64 < n
+            && HEX_VAL[src[pos + 1u64].to_u64()] != 255u8
+            && HEX_VAL[src[pos + 2u64].to_u64()] != 255u8
+        {
+            return 3u64
+        }
+        return 0u64
+    }
+    if b == 0x5Cu8 {
+        if pos + 1u64 < n && (LEX_CLASS[src[pos + 1u64].to_u64()] & CLS_PN_ESC) != 0u8 {
+            return 2u64
+        }
+        return 0u64
+    }
+    0u64
+}
+
+/// Scan `PN_LOCAL` starting at `pos` (returning new position; equals `pos` if no valid start).
+/// Guarantees `PN_LOCAL` never ends on `.` (unless escaped as `\.`).
+priv fn scan_pn_local(src: [u8], pos: u64) -> u64 {
+    let n: u64 = src.len()
+    if pos >= n {
+        return pos
+    }
+    let cur: u64 = pos
+    // Start char: PN_CHARS_U | ':' | [0-9] | PLX
+    let b0: u8 = src[cur]
+    if b0 < 0x80u8 {
+        if (LEX_CLASS[b0.to_u64()] & CLS_VAR) != 0u8 || b0 == 0x3Au8 {
+            cur += 1u64
+        } else {
+            let pl: u64 = plx_len_at(src, cur)
+            if pl == 0u64 { return pos }
+            cur += pl
+        }
+    } else {
+        let ulen: u64 = pn_chars_u_len_at(src, cur)
+        if ulen == 0u64 { return pos }
+        cur += ulen
+    }
+
+    let last_valid: u64 = cur
+    while cur < n {
+        let b: u8 = src[cur]
+        if b < 0x80u8 {
+            if (LEX_CLASS[b.to_u64()] & CLS_PN_CHAR) != 0u8 || b == 0x3Au8 {
+                cur += 1u64
+                last_valid = cur
+            } else if b == 0x2Eu8 {
+                cur += 1u64
+            } else {
+                let pl: u64 = plx_len_at(src, cur)
+                if pl > 0u64 {
+                    cur += pl
+                    last_valid = cur
+                } else {
+                    break
+                }
+            }
+        } else {
+            let ulen: u64 = pn_chars_len_at(src, cur)
+            if ulen > 0u64 {
+                cur += ulen
+                last_valid = cur
+            } else {
+                break
+            }
+        }
+    }
+    last_valid
+}
+
+/// Snapshot of lexer position + current token for O(1) stack-only backtracking / lookahead.
+@derive(Copy, Eq)
+pub struct LexerState {
+    pub pos: u64,
+    pub tok_kind: TokenKind,
+    pub tok_kw: Keyword,
+    pub tok_start: u64,
+    pub tok_end: u64,
+    pub tok_aux: u64,
+    pub tok_pos: u64,
+}
+
+/// Streaming single-token-lookahead SPARQL 1.1 lexer over `[u8]`.
+@derive(Copy)
+pub struct Lexer {
+    pub pos: u64,
+    pub tok_kind: TokenKind,
+    pub tok_kw: Keyword,
+    pub tok_start: u64,
+    pub tok_end: u64,
+    /// Secondary split index (colon offset for `PNameLn`).
+    pub tok_aux: u64,
+    /// Original byte offset where the current token started (for error diagnostics).
+    pub tok_pos: u64,
+}
+
+/// Create a `Lexer` initialized at the first token of `src`.
+pub fn Lexer.new(src: [u8]) -> Lexer fails { SparqlError } {
+    let lex: Lexer = Lexer {
+        pos: 0u64,
+        tok_kind: .Eof,
+        tok_kw: .None,
+        tok_start: 0u64,
+        tok_end: 0u64,
+        tok_aux: 0u64,
+        tok_pos: 0u64,
+    }
+    lex.advance(src)?
+    lex
+}
+
+/// Save current lexer state on the stack (zero allocation).
+@inline(always)
+pub fn Lexer.save(lex: Lexer) -> LexerState {
+    LexerState {
+        pos: lex.pos,
+        tok_kind: lex.tok_kind,
+        tok_kw: lex.tok_kw,
+        tok_start: lex.tok_start,
+        tok_end: lex.tok_end,
+        tok_aux: lex.tok_aux,
+        tok_pos: lex.tok_pos,
+    }
+}
+
+/// Restore a previously saved `LexerState`.
+@inline(always)
+pub fn Lexer.restore(mut lex: Lexer, st: LexerState) {
+    lex.pos = st.pos
+    lex.tok_kind = st.tok_kind
+    lex.tok_kw = st.tok_kw
+    lex.tok_start = st.tok_start
+    lex.tok_end = st.tok_end
+    lex.tok_aux = st.tok_aux
+    lex.tok_pos = st.tok_pos
+}
+
+/// Rewind to byte offset `new_pos` and lex the next token.
+pub fn Lexer.seek_and_advance(mut lex: Lexer, src: [u8], new_pos: u64) fails { SparqlError } {
+    lex.pos = new_pos
+    lex.advance(src)?
+}
+
+/// Skip whitespace and `#` comments starting at `pos`.
+@inline(always)
+priv fn skip_ws_and_comments(src: [u8], start_pos: u64) -> u64 {
+    let n: u64 = src.len()
+    let p: u64 = start_pos
+    while p < n {
+        let b: u8 = src[p]
+        if (LEX_CLASS[b.to_u64()] & CLS_WS) != 0u8 {
+            p += 1u64
+        } else if b == 0x23u8 {
+            p += 1u64
+            while p < n && src[p] != 0x0Au8 && src[p] != 0x0Du8 {
+                p += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Advance the lexer to the next SPARQL 1.1 token.
+pub fn Lexer.advance(mut lex: Lexer, src: [u8]) fails { SparqlError } {
+    let n: u64 = src.len()
+    let p: u64 = skip_ws_and_comments(src, lex.pos)
+    lex.tok_kw = .None
+    lex.tok_aux = 0u64
+    lex.tok_pos = p
+
+    if p >= n {
+        lex.pos = n
+        lex.tok_kind = .Eof
+        lex.tok_start = n
+        lex.tok_end = n
+        return
+    }
+
+    let b: u8 = src[p]
+
+    // Fast path: single-byte delimiters and unambiguous symbols
+    if b == 0x7Bu8 { lex.pos = p + 1u64; lex.tok_kind = .LBrace; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x7Du8 { lex.pos = p + 1u64; lex.tok_kind = .RBrace; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x28u8 { lex.pos = p + 1u64; lex.tok_kind = .LParen; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x29u8 { lex.pos = p + 1u64; lex.tok_kind = .RParen; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x5Bu8 { lex.pos = p + 1u64; lex.tok_kind = .LBracket; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x5Du8 { lex.pos = p + 1u64; lex.tok_kind = .RBracket; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x2Cu8 { lex.pos = p + 1u64; lex.tok_kind = .Comma; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x3Bu8 { lex.pos = p + 1u64; lex.tok_kind = .Semicolon; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x2Au8 { lex.pos = p + 1u64; lex.tok_kind = .Star; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x2Fu8 { lex.pos = p + 1u64; lex.tok_kind = .Slash; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x2Bu8 { lex.pos = p + 1u64; lex.tok_kind = .Plus; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x2Du8 { lex.pos = p + 1u64; lex.tok_kind = .Minus; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+    if b == 0x3Du8 { lex.pos = p + 1u64; lex.tok_kind = .Eq; lex.tok_start = p; lex.tok_end = p + 1u64; return }
+
+    // Variables (`?name`, `$name`) and property path `?`
+    if b == 0x3Fu8 || b == 0x24u8 {
+        let vstart: u64 = p + 1u64
+        let vlen: u64 = varname_cont_len_at(src, vstart)
+        if vlen > 0u64 {
+            let cur: u64 = vstart + vlen
+            while cur < n {
+                let c: u8 = src[cur]
+                if c < 0x80u8 {
+                    if (LEX_CLASS[c.to_u64()] & CLS_VAR) != 0u8 {
+                        cur += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    let cl: u64 = varname_cont_len_at(src, cur)
+                    if cl > 0u64 {
+                        cur += cl
+                    } else {
+                        break
+                    }
+                }
+            }
+            lex.pos = cur
+            lex.tok_kind = .Var
+            lex.tok_start = vstart
+            lex.tok_end = cur
+            return
+        }
+        if b == 0x3Fu8 {
+            lex.pos = p + 1u64
+            lex.tok_kind = .Question
+            lex.tok_start = p
+            lex.tok_end = p + 1u64
+            return
+        }
+        fail .UnexpectedToken { at: p, expected: "variable name after '$'" }
+    }
+
+    // `<iri>`, `<=`, or `<`
+    if b == 0x3Cu8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x3Du8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .LtEq
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+            return
+        }
+        // Try scanning IRIREF (`<...>`) without disallowed IRI chars
+        let cur: u64 = p + 1u64
+        let found_close: bool = false
+        while cur < n {
+            let c: u8 = src[cur]
+            if c == 0x3Eu8 {
+                found_close = true
+                break
+            }
+            // Disallowed in IRIREF: <= 0x20, <, ", {, }, |, ^, `
+            if c <= 0x20u8 || c == 0x3Cu8 || c == 0x22u8 || c == 0x7Bu8 || c == 0x7Du8
+                || c == 0x7Cu8 || c == 0x5Eu8 || c == 0x60u8
+            {
+                break
+            }
+            if c == 0x5Cu8 {
+                // Allow \uXXXX / \UXXXXXXXX inside IRIREF
+                if cur + 1u64 < n && (src[cur + 1u64] == 0x75u8 || src[cur + 1u64] == 0x55u8) {
+                    cur += 2u64
+                    continue
+                }
+                break
+            }
+            cur += 1u64
+        }
+        if found_close {
+            lex.pos = cur + 1u64
+            lex.tok_kind = .IriRef
+            lex.tok_start = p + 1u64
+            lex.tok_end = cur
+            return
+        }
+        lex.pos = p + 1u64
+        lex.tok_kind = .Lt
+        lex.tok_start = p
+        lex.tok_end = p + 1u64
+        return
+    }
+
+    // `>=` or `>`
+    if b == 0x3Eu8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x3Du8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .GtEq
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+        } else {
+            lex.pos = p + 1u64
+            lex.tok_kind = .Gt
+            lex.tok_start = p
+            lex.tok_end = p + 1u64
+        }
+        return
+    }
+
+    // `!=` or `!`
+    if b == 0x21u8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x3Du8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .BangEq
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+        } else {
+            lex.pos = p + 1u64
+            lex.tok_kind = .Bang
+            lex.tok_start = p
+            lex.tok_end = p + 1u64
+        }
+        return
+    }
+
+    // `||` or `|`
+    if b == 0x7Cu8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x7Cu8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .OrOr
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+        } else {
+            lex.pos = p + 1u64
+            lex.tok_kind = .Pipe
+            lex.tok_start = p
+            lex.tok_end = p + 1u64
+        }
+        return
+    }
+
+    // `&&`
+    if b == 0x26u8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x26u8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .AndAnd
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+            return
+        }
+        fail .UnexpectedToken { at: p, expected: "'&&'" }
+    }
+
+    // `^^` or `^`
+    if b == 0x5Eu8 {
+        if p + 1u64 < n && src[p + 1u64] == 0x5Eu8 {
+            lex.pos = p + 2u64
+            lex.tok_kind = .CaretCaret
+            lex.tok_start = p
+            lex.tok_end = p + 2u64
+        } else {
+            lex.pos = p + 1u64
+            lex.tok_kind = .Caret
+            lex.tok_start = p
+            lex.tok_end = p + 1u64
+        }
+        return
+    }
+
+    // String literals: `"..."`, `"""..."""`, `'...'`, `'''...'''`
+    if b == 0x22u8 || b == 0x27u8 {
+        lex.lex_string(src, p, b)?
+        return
+    }
+
+    // Language tag `@en-us`
+    if b == 0x40u8 {
+        let cur: u64 = p + 1u64
+        let seg: u64 = 0u64
+        while cur < n && (LEX_CLASS[src[cur].to_u64()] & CLS_ALPHA) != 0u8 {
+            cur += 1u64
+            seg += 1u64
+        }
+        if seg == 0u64 {
+            fail .InvalidLanguageTag { at: p }
+        }
+        while cur < n && src[cur] == 0x2Du8 {
+            let dash: u64 = cur
+            cur += 1u64
+            let sub: u64 = 0u64
+            while cur < n && ((LEX_CLASS[src[cur].to_u64()] & (CLS_ALPHA | CLS_DIGIT)) != 0u8) {
+                cur += 1u64
+                sub += 1u64
+            }
+            if sub == 0u64 {
+                cur = dash
+                break
+            }
+        }
+        lex.pos = cur
+        lex.tok_kind = .LangTag
+        lex.tok_start = p + 1u64
+        lex.tok_end = cur
+        return
+    }
+
+    // Empty-prefix `:` or `:local`
+    if b == 0x3Au8 {
+        let local_end: u64 = scan_pn_local(src, p + 1u64)
+        lex.pos = local_end
+        lex.tok_start = p
+        lex.tok_end = local_end
+        if local_end > p + 1u64 {
+            lex.tok_kind = .PNameLn
+            lex.tok_aux = p
+        } else {
+            lex.tok_kind = .PNameNs
+            lex.tok_end = p
+        }
+        return
+    }
+
+    // Blank node label `_:label`
+    if b == 0x5Fu8 && p + 1u64 < n && src[p + 1u64] == 0x3Au8 {
+        let bstart: u64 = p + 2u64
+        if bstart >= n {
+            fail .UnexpectedToken { at: p, expected: "blank node label after '_:'" }
+        }
+        let cur: u64 = bstart
+        let c0: u8 = src[cur]
+        if c0 < 0x80u8 {
+            if (LEX_CLASS[c0.to_u64()] & CLS_VAR) == 0u8 {
+                fail .UnexpectedToken { at: p, expected: "blank node label after '_:'" }
+            }
+            cur += 1u64
+        } else {
+            let u0: u64 = pn_chars_u_len_at(src, cur)
+            if u0 == 0u64 {
+                fail .UnexpectedToken { at: p, expected: "blank node label after '_:'" }
+            }
+            cur += u0
+        }
+        let last_valid: u64 = cur
+        while cur < n {
+            let c: u8 = src[cur]
+            if c < 0x80u8 {
+                if (LEX_CLASS[c.to_u64()] & CLS_PN_CHAR) != 0u8 {
+                    cur += 1u64
+                    last_valid = cur
+                } else if c == 0x2Eu8 {
+                    cur += 1u64
+                } else {
+                    break
+                }
+            } else {
+                let cl: u64 = pn_chars_len_at(src, cur)
+                if cl > 0u64 {
+                    cur += cl
+                    last_valid = cur
+                } else {
+                    break
+                }
+            }
+        }
+        lex.pos = last_valid
+        lex.tok_kind = .BlankNodeLabel
+        lex.tok_start = bstart
+        lex.tok_end = last_valid
+        return
+    }
+
+    // Dot `.` or leading-dot Decimal/Double `.5` / `.5e2`
+    if b == 0x2Eu8 {
+        if p + 1u64 < n && (LEX_CLASS[src[p + 1u64].to_u64()] & CLS_DIGIT) != 0u8 {
+            lex.lex_number_after_dot(src, p)
+            return
+        }
+        lex.pos = p + 1u64
+        lex.tok_kind = .Dot
+        lex.tok_start = p
+        lex.tok_end = p + 1u64
+        return
+    }
+
+    // Numeric literals (`INTEGER`, `DECIMAL`, `DOUBLE`)
+    if (LEX_CLASS[b.to_u64()] & CLS_DIGIT) != 0u8 {
+        lex.lex_number(src, p)
+        return
+    }
+
+    // Identifiers, keywords, `PNAME_NS`, `PNAME_LN`
+    let base_len: u64 = pn_chars_base_len_at(src, p)
+    if base_len > 0u64 {
+        let cur: u64 = p + base_len
+        // Fast scan of pure word chars (letters, digits, '_') first
+        let has_hyphen_or_dot: bool = false
+        let last_valid: u64 = cur
+        while cur < n {
+            let c: u8 = src[cur]
+            if c < 0x80u8 {
+                let cls: u8 = LEX_CLASS[c.to_u64()]
+                if (cls & CLS_VAR) != 0u8 {
+                    cur += 1u64
+                    last_valid = cur
+                } else if c == 0x2Du8 {
+                    has_hyphen_or_dot = true
+                    cur += 1u64
+                    last_valid = cur
+                } else if c == 0x2Eu8 {
+                    has_hyphen_or_dot = true
+                    cur += 1u64
+                } else {
+                    break
+                }
+            } else {
+                let cl: u64 = pn_chars_len_at(src, cur)
+                if cl > 0u64 {
+                    cur += cl
+                    last_valid = cur
+                } else {
+                    break
+                }
+            }
+        }
+        // Check if followed immediately by `:` -> PNAME_NS or PNAME_LN
+        if last_valid < n && src[last_valid] == 0x3Au8 {
+            let colon: u64 = last_valid
+            let local_end: u64 = scan_pn_local(src, colon + 1u64)
+            lex.pos = local_end
+            lex.tok_start = p
+            if local_end > colon + 1u64 {
+                lex.tok_kind = .PNameLn
+                lex.tok_aux = colon
+                lex.tok_end = local_end
+            } else {
+                lex.tok_kind = .PNameNs
+                lex.tok_end = colon
+            }
+            return
+        }
+        // Otherwise it's a keyword/word (must stop before '-' or '.' since SPARQL keywords have no '-' or '.')
+        if has_hyphen_or_dot {
+            let wend: u64 = p + base_len
+            while wend < last_valid {
+                let c: u8 = src[wend]
+                if c < 0x80u8 {
+                    if (LEX_CLASS[c.to_u64()] & CLS_VAR) != 0u8 {
+                        wend += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    let cl: u64 = varname_cont_len_at(src, wend)
+                    if cl > 0u64 {
+                        wend += cl
+                    } else {
+                        break
+                    }
+                }
+            }
+            last_valid = wend
+        }
+        lex.pos = last_valid
+        lex.tok_kind = .Word
+        lex.tok_start = p
+        lex.tok_end = last_valid
+        lex.tok_kw = classify_keyword(src, p, last_valid)
+        return
+    }
+
+    fail .UnexpectedToken { at: p, expected: "SPARQL token" }
+}
+
+priv fn Lexer.lex_string(mut lex: Lexer, src: [u8], start: u64, quote: u8) fails { SparqlError } {
+    let n: u64 = src.len()
+    // Check long string `"""` or `'''`
+    if start + 2u64 < n && src[start + 1u64] == quote && src[start + 2u64] == quote {
+        let cur: u64 = start + 3u64
+        let body_start: u64 = cur
+        while cur < n {
+            let c: u8 = src[cur]
+            if c == 0x5Cu8 {
+                if cur + 1u64 >= n {
+                    fail .UnterminatedToken { at: start, kind: "long string literal" }
+                }
+                cur += 2u64
+            } else if c == quote && cur + 2u64 < n && src[cur + 1u64] == quote && src[cur + 2u64] == quote {
+                lex.pos = cur + 3u64
+                lex.tok_kind = if quote == 0x22u8 { .StringLong2 } else { .StringLong1 }
+                lex.tok_start = body_start
+                lex.tok_end = cur
+                return
+            } else {
+                cur += 1u64
+            }
+        }
+        fail .UnterminatedToken { at: start, kind: "long string literal" }
+    }
+
+    let cur: u64 = start + 1u64
+    let body_start: u64 = cur
+    while cur < n {
+        let c: u8 = src[cur]
+        if c == quote {
+            lex.pos = cur + 1u64
+            lex.tok_kind = if quote == 0x22u8 { .String2 } else { .String1 }
+            lex.tok_start = body_start
+            lex.tok_end = cur
+            return
+        }
+        if c == 0x0Au8 || c == 0x0Du8 {
+            fail .UnterminatedToken { at: start, kind: "string literal" }
+        }
+        if c == 0x5Cu8 {
+            if cur + 1u64 >= n {
+                fail .UnterminatedToken { at: start, kind: "string literal" }
+            }
+            cur += 2u64
+        } else {
+            cur += 1u64
+        }
+    }
+    fail .UnterminatedToken { at: start, kind: "string literal" }
+}
+
+priv fn scan_exponent(src: [u8], pos: u64) -> Option<u64> {
+    let n: u64 = src.len()
+    if pos >= n || (src[pos] != 0x65u8 && src[pos] != 0x45u8) {
+        return .None
+    }
+    let cur: u64 = pos + 1u64
+    if cur < n && (src[cur] == 0x2Bu8 || src[cur] == 0x2Du8) {
+        cur += 1u64
+    }
+    let dstart: u64 = cur
+    while cur < n && (LEX_CLASS[src[cur].to_u64()] & CLS_DIGIT) != 0u8 {
+        cur += 1u64
+    }
+    if cur > dstart { .Some(cur) } else { .None }
+}
+
+priv fn Lexer.lex_number_after_dot(mut lex: Lexer, src: [u8], start: u64) {
+    let n: u64 = src.len()
+    let cur: u64 = start + 1u64
+    while cur < n && (LEX_CLASS[src[cur].to_u64()] & CLS_DIGIT) != 0u8 {
+        cur += 1u64
+    }
+    if scan_exponent(src, cur) is .Some(end_exp) {
+        lex.pos = end_exp
+        lex.tok_kind = .Double
+        lex.tok_start = start
+        lex.tok_end = end_exp
+        return
+    }
+    lex.pos = cur
+    lex.tok_kind = .Decimal
+    lex.tok_start = start
+    lex.tok_end = cur
+}
+
+priv fn Lexer.lex_number(mut lex: Lexer, src: [u8], start: u64) {
+    let n: u64 = src.len()
+    let cur: u64 = start
+    while cur < n && (LEX_CLASS[src[cur].to_u64()] & CLS_DIGIT) != 0u8 {
+        cur += 1u64
+    }
+    // Check '.' followed by digits or exponent (NOTE: trailing '.' like `42.` without exponent/digits is Integer + Dot!)
+    if cur < n && src[cur] == 0x2Eu8 {
+        let after_dot: u64 = cur + 1u64
+        if after_dot < n && (LEX_CLASS[src[after_dot].to_u64()] & CLS_DIGIT) != 0u8 {
+            let dcur: u64 = after_dot
+            while dcur < n && (LEX_CLASS[src[dcur].to_u64()] & CLS_DIGIT) != 0u8 {
+                dcur += 1u64
+            }
+            if scan_exponent(src, dcur) is .Some(end_exp) {
+                lex.pos = end_exp
+                lex.tok_kind = .Double
+                lex.tok_start = start
+                lex.tok_end = end_exp
+                return
+            }
+            lex.pos = dcur
+            lex.tok_kind = .Decimal
+            lex.tok_start = start
+            lex.tok_end = dcur
+            return
+        }
+        if scan_exponent(src, after_dot) is .Some(end_exp) {
+            lex.pos = end_exp
+            lex.tok_kind = .Double
+            lex.tok_start = start
+            lex.tok_end = end_exp
+            return
+        }
+    }
+    if scan_exponent(src, cur) is .Some(end_exp) {
+        lex.pos = end_exp
+        lex.tok_kind = .Double
+        lex.tok_start = start
+        lex.tok_end = end_exp
+        return
+    }
+    lex.pos = cur
+    lex.tok_kind = .Integer
+    lex.tok_start = start
+    lex.tok_end = cur
+}

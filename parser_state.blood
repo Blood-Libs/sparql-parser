@@ -1,0 +1,733 @@
+/// Parser state, hybrid fast/HashDoS-safe prefix table, algebra helpers, and literal/IRI decoding.
+namespace sparql_parser
+
+/// Deterministic SipHash-1-3 key for `std.SecureMap` fallback when a query declares >16 prefixes.
+priv fn sparql_prefix_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x73u8, 0x70u8, 0x61u8, 0x72u8,
+        0x71u8, 0x6Cu8, 0x5Fu8, 0x70u8,
+        0x10u8, 0x4Du8, 0x9Au8, 0x3Bu8,
+        0xC7u8, 0x52u8, 0xE1u8, 0x8Fu8,
+    ])
+}
+
+/// Threshold at which `PrefixTable` promotes from linear array lookup to `std.SecureMap`.
+priv const PREFIX_SMALL_LIMIT: u64 = 16u64
+
+priv struct PrefixEntry {
+    name: str,
+    iri: str,
+}
+
+/// Hybrid prefix table: zero-hash linear scan for <= 16 prefixes (99% of real queries),
+/// automatically promoted to HashDoS-resistant `std.SecureMap` above 16 prefixes.
+priv struct PrefixTable {
+    small: Vec<PrefixEntry>,
+    large: Option<std.SecureMap<str, str>>,
+}
+
+priv fn prefix_table_new() -> PrefixTable {
+    PrefixTable {
+        small: Vec.with_capacity(8u64),
+        large: .None,
+    }
+}
+
+priv fn prefix_table_insert(mut t: PrefixTable, move name: str, move iri: str) {
+    if t.large.is_some() {
+        let taken: Option<std.SecureMap<str, str>> = std.mem.replace(mut t.large, .None)
+        if taken is .Some(map) {
+            map.insert(move name, move iri)
+            t.large = .Some(move map)
+        }
+        return
+    }
+    let n: u64 = t.small.len()
+    let i: u64 = 0u64
+    while i < n {
+        if t.small[i].name == name {
+            t.small[i].iri = iri
+            return
+        }
+        i += 1u64
+    }
+    if n < PREFIX_SMALL_LIMIT {
+        t.small.push(PrefixEntry { name, iri })
+        return
+    }
+    let map: std.SecureMap<str, str> = std.SecureMap.with_key(sparql_prefix_sip_key())
+    for entry in move std.mem.take(mut t.small) {
+        map.insert(move entry.name, move entry.iri)
+    }
+    map.insert(move name, move iri)
+    t.large = .Some(move map)
+}
+
+/// Compare a stored `str` against byte slice `src[start..end]` without allocating.
+@inline(always)
+priv fn str_eq_slice(s: str, src: [u8], start: u64, end: u64) -> bool {
+    let sb: [u8] = s
+    let n: u64 = end - start
+    if sb.len() != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if sb[i] != src[start + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Expand `PNAME_NS` (`ns:`) directly into a `NamedNode` without intermediate key allocation in small tables.
+priv fn prefix_expand_ns(t: PrefixTable, src: [u8], ns_start: u64, ns_end: u64, at: u64) -> NamedNode fails { SparqlError } {
+    if t.large is .Some(map) {
+        let key: str = std.text.from_utf8_slice(src[ns_start..ns_end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+        if map.get_view(key) is .Some(base) {
+            return NamedNode.new_unchecked(base.to_owned())
+        }
+        fail .UnknownPrefix { at, prefix: key }
+    }
+    let n: u64 = t.small.len()
+    let i: u64 = 0u64
+    while i < n {
+        if str_eq_slice(t.small[i].name, src, ns_start, ns_end) {
+            return NamedNode.new_unchecked(t.small[i].iri.clone())
+        }
+        i += 1u64
+    }
+    let pfx: str = std.text.from_utf8_slice(src[ns_start..ns_end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    fail .UnknownPrefix { at, prefix: pfx }
+}
+
+/// Expand `PNAME_LN` (`ns:local`) into a validated `NamedNode` in a single buffer allocation.
+priv fn prefix_expand_ln(
+    t: PrefixTable,
+    src: [u8],
+    ns_start: u64,
+    colon: u64,
+    local_end: u64,
+    at: u64,
+) -> NamedNode fails { SparqlError } {
+    let local_start: u64 = colon + 1u64
+    let local_len: u64 = local_end - local_start
+    if t.large is .Some(map) {
+        let key: str = std.text.from_utf8_slice(src[ns_start..colon]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+        let .Some(base_v) = map.get_view(key) else {
+            fail .UnknownPrefix { at, prefix: key }
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_v.len() + local_len)
+        out.push_str(base_v)
+        append_unescaped_pn_local(mut out, src, local_start, local_end)
+        let full_iri: str = out.to_str() catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+        if !is_valid_iri_bytes(full_iri) {
+            fail .InvalidIri { at, detail: "expanded prefixed name is not a valid IRI" }
+        }
+        return NamedNode.new_unchecked(move full_iri)
+    }
+    let n: u64 = t.small.len()
+    let i: u64 = 0u64
+    while i < n {
+        if str_eq_slice(t.small[i].name, src, ns_start, colon) {
+            let base: view str = t.small[i].iri
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + local_len)
+            out.push_str(base)
+            append_unescaped_pn_local(mut out, src, local_start, local_end)
+            let full_iri: str = out.to_str() catch {
+                std.Malformed { .. } => fail .InvalidUtf8 { at },
+            }
+            if !is_valid_iri_bytes(full_iri) {
+                fail .InvalidIri { at, detail: "expanded prefixed name is not a valid IRI" }
+            }
+            return NamedNode.new_unchecked(move full_iri)
+        }
+        i += 1u64
+    }
+    let pfx: str = std.text.from_utf8_slice(src[ns_start..colon]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    fail .UnknownPrefix { at, prefix: pfx }
+}
+
+/// Internal triple-or-path item produced while desugaring `TriplesBlock`.
+priv enum TripleOrPath {
+    Triple(TriplePattern),
+    Path {
+        subject: TermPattern,
+        path: PropertyPathExpression,
+        object: TermPattern,
+    },
+}
+
+/// Internal verb in `PropertyListPath`: either a variable or a property path expression.
+priv enum VerbOrPath {
+    Variable(Variable),
+    Path(PropertyPathExpression),
+}
+
+priv struct PropObjects {
+    verb: NamedNodePattern,
+    objects: Vec<TermPattern>,
+}
+
+priv struct PropPathObjects {
+    verb: VerbOrPath,
+    objects: Vec<TermPattern>,
+}
+
+priv struct FocusedTriples {
+    focus: TermPattern,
+    patterns: Vec<TriplePattern>,
+}
+
+priv struct FocusedPathTriples {
+    focus: TermPattern,
+    patterns: Vec<TripleOrPath>,
+}
+
+priv struct PropListResult {
+    props: Vec<PropObjects>,
+    patterns: Vec<TriplePattern>,
+}
+
+priv struct PropPathListResult {
+    props: Vec<PropPathObjects>,
+    patterns: Vec<TripleOrPath>,
+}
+
+/// Core mutable parser state held on the stack for a single `parse_query` / `parse_update` call.
+priv struct Parser {
+    lex: Lexer,
+    base_iri: Option<str>,
+    prefixes: PrefixTable,
+    custom_aggregates: Vec<str>,
+    used_bnodes: Vec<str>,
+    currently_used_bnodes: Vec<str>,
+    aggregates: Vec<Vec<AggregateBinding>>,
+    seen_dunder_vars: Vec<str>,
+    synth_var_counter: u64,
+    bnode_counter: u64,
+    depth: u64,
+    allow_aggregates: bool,
+}
+
+priv fn parser_new(
+    src: [u8],
+    move base_iri: Option<str>,
+    move prefixes: PrefixTable,
+    move custom_aggregates: Vec<str>,
+) -> Parser fails { SparqlError } {
+    let lex: Lexer = Lexer.new(src)?
+    Parser {
+        lex,
+        base_iri,
+        prefixes,
+        custom_aggregates,
+        used_bnodes: [],
+        currently_used_bnodes: [],
+        aggregates: [],
+        seen_dunder_vars: [],
+        synth_var_counter: 0u64,
+        bnode_counter: 0u64,
+        depth: 0u64,
+        allow_aggregates: false,
+    }
+}
+
+@inline(always)
+priv fn p_advance(mut p: Parser, src: [u8]) fails { SparqlError } {
+    p.lex.advance(src)?
+}
+
+@inline(always)
+priv fn p_enter_depth(mut p: Parser) fails { SparqlError } {
+    if p.depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { at: p.lex.tok_pos, limit: MAX_DEPTH }
+    }
+    p.depth += 1u64
+}
+
+@inline(always)
+priv fn p_leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+@inline(always)
+priv fn p_at_kw(p: Parser, kw: Keyword) -> bool {
+    p.lex.tok_kind == .Word && p.lex.tok_kw == kw
+}
+
+@inline(always)
+priv fn p_at_iri(p: Parser) -> bool {
+    p.lex.tok_kind == .IriRef || p.lex.tok_kind == .PNameNs || p.lex.tok_kind == .PNameLn
+}
+
+@inline(always)
+priv fn p_at_string(p: Parser) -> bool {
+    p.lex.tok_kind == .String1
+        || p.lex.tok_kind == .String2
+        || p.lex.tok_kind == .StringLong1
+        || p.lex.tok_kind == .StringLong2
+}
+
+priv fn p_expect_kind(mut p: Parser, src: [u8], kind: TokenKind, expected: str) fails { SparqlError } {
+    if p.lex.tok_kind != kind {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: expected.clone() }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: expected.clone() }
+    }
+    p_advance(mut p, src)?
+}
+
+priv fn p_expect_kw(mut p: Parser, src: [u8], kw: Keyword, expected: str) fails { SparqlError } {
+    if !p_at_kw(p, kw) {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: expected.clone() }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: expected.clone() }
+    }
+    p_advance(mut p, src)?
+}
+
+priv fn p_fresh_bnode(mut p: Parser) -> BlankNode {
+    let id: u64 = p.bnode_counter
+    p.bnode_counter += 1u64
+    BlankNode.new_unchecked("b${id}")
+}
+
+priv fn p_fresh_synth_var(mut p: Parser) -> Variable {
+    while true {
+        let id: u64 = p.synth_var_counter
+        p.synth_var_counter += 1u64
+        let cand: str = "__agg${id}"
+        let collides: bool = for seen in p.seen_dunder_vars {
+            if seen == cand { break true }
+        } else {
+            false
+        }
+        if !collides {
+            p.seen_dunder_vars.push(cand.clone())
+            return Variable.new_unchecked(move cand)
+        }
+    }
+    Variable.new_unchecked("__agg")
+}
+
+priv fn p_register_aggregate(mut p: Parser, move agg: AggregateExpression, at: u64) -> Variable fails { SparqlError } {
+    if !p.allow_aggregates || p.aggregates.is_empty() {
+        fail .SemanticError { at, message: "aggregate function not allowed in this position" }
+    }
+    let top: u64 = p.aggregates.len() - 1u64
+    let cur_len: u64 = p.aggregates[top].len()
+    let i: u64 = 0u64
+    while i < cur_len {
+        if p.aggregates[top][i].aggregate == agg {
+            return p.aggregates[top][i].variable.clone()
+        }
+        i += 1u64
+    }
+    let v: Variable = p_fresh_synth_var(mut p)
+    p.aggregates[top].push(AggregateBinding { variable: v.clone(), aggregate: agg })
+    v
+}
+
+priv fn p_is_custom_aggregate(p: Parser, iri: str) -> bool {
+    for c in p.custom_aggregates {
+        if c == iri {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p_close_bnode_scope(mut p: Parser) {
+    if p.currently_used_bnodes.is_empty() {
+        return
+    }
+    for b in move std.mem.take(mut p.currently_used_bnodes) {
+        let seen: bool = for u in p.used_bnodes {
+            if u == b {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            p.used_bnodes.push(move b)
+        }
+    }
+}
+
+priv fn p_clear_current_bnodes(mut p: Parser) {
+    p.currently_used_bnodes.clear()
+}
+
+priv fn p_clear_all_bnodes(mut p: Parser) {
+    p.used_bnodes.clear()
+    p.currently_used_bnodes.clear()
+}
+
+priv fn p_record_bnode_label(mut p: Parser, move label: str, at: u64) -> BlankNode fails { SparqlError } {
+    for u in p.used_bnodes {
+        if u == label {
+            fail .SharedBlankNode { at, label }
+        }
+    }
+    let seen: bool = for c in p.currently_used_bnodes {
+        if c == label {
+            break true
+        }
+    } else {
+        false
+    }
+    if !seen {
+        p.currently_used_bnodes.push(label.clone())
+    }
+    BlankNode.new_unchecked(move label)
+}
+
+priv fn p_parse_iriref(mut p: Parser, src: [u8]) -> str fails { SparqlError } {
+    if p.lex.tok_kind != .IriRef {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: "IRI reference '<...>'" }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "IRI reference '<...>'" }
+    }
+    let at: u64 = p.lex.tok_pos
+    let raw: str = unescape_iri_slice(src, p.lex.tok_start, p.lex.tok_end, at)?
+    p_advance(mut p, src)?
+    resolve_iri(p.base_iri, raw, at)?
+}
+
+priv fn p_parse_iri(mut p: Parser, src: [u8]) -> NamedNode fails { SparqlError } {
+    let at: u64 = p.lex.tok_pos
+    if p.lex.tok_kind == .IriRef {
+        let s: str = p_parse_iriref(mut p, src)?
+        return NamedNode.new_unchecked(move s)
+    }
+    if p.lex.tok_kind == .PNameNs {
+        let ns_start: u64 = p.lex.tok_start
+        let ns_end: u64 = p.lex.tok_end
+        let nn: NamedNode = prefix_expand_ns(p.prefixes, src, ns_start, ns_end, at)?
+        p_advance(mut p, src)?
+        return nn
+    }
+    if p.lex.tok_kind == .PNameLn {
+        let ns_start: u64 = p.lex.tok_start
+        let colon: u64 = p.lex.tok_aux
+        let local_end: u64 = p.lex.tok_end
+        let nn: NamedNode = prefix_expand_ln(p.prefixes, src, ns_start, colon, local_end, at)?
+        p_advance(mut p, src)?
+        return nn
+    }
+    if p.lex.tok_kind == .Eof {
+        fail .UnexpectedEof { at, expected: "IRI or prefixed name" }
+    }
+    fail .UnexpectedToken { at, expected: "IRI or prefixed name" }
+}
+
+priv fn p_parse_var(mut p: Parser, src: [u8]) -> Variable fails { SparqlError } {
+    if p.lex.tok_kind != .Var {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: "variable (?x or $$x)" }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "variable (?x or $$x)" }
+    }
+    let at: u64 = p.lex.tok_pos
+    let name: str = std.text.from_utf8_slice(src[p.lex.tok_start..p.lex.tok_end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    if p.lex.tok_end - p.lex.tok_start >= 2u64
+        && src[p.lex.tok_start] == 0x5Fu8
+        && src[p.lex.tok_start + 1u64] == 0x5Fu8
+    {
+        p.seen_dunder_vars.push(name.clone())
+    }
+    p_advance(mut p, src)?
+    Variable.new_unchecked(move name)
+}
+
+priv fn p_parse_var_or_iri(mut p: Parser, src: [u8]) -> NamedNodePattern fails { SparqlError } {
+    if p.lex.tok_kind == .Var {
+        return .Variable(p_parse_var(mut p, src)?)
+    }
+    .NamedNode(p_parse_iri(mut p, src)?)
+}
+
+priv fn p_parse_string(mut p: Parser, src: [u8]) -> str fails { SparqlError } {
+    if !p_at_string(p) {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: "string literal" }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "string literal" }
+    }
+    let at: u64 = p.lex.tok_pos
+    let s: str = unescape_string_slice(src, p.lex.tok_start, p.lex.tok_end, at)?
+    p_advance(mut p, src)?
+    s
+}
+
+priv fn p_parse_rdf_literal(mut p: Parser, src: [u8]) -> Literal fails { SparqlError } {
+    let val: str = p_parse_string(mut p, src)?
+    if p.lex.tok_kind == .LangTag {
+        let at: u64 = p.lex.tok_pos
+        let lang: str = normalize_lang_tag(src, p.lex.tok_start, p.lex.tok_end, at)?
+        p_advance(mut p, src)?
+        return Literal.language_tagged(move val, move lang)
+    }
+    if p.lex.tok_kind == .CaretCaret {
+        p_advance(mut p, src)?
+        let dt: NamedNode = p_parse_iri(mut p, src)?
+        return Literal.typed(move val, move dt)
+    }
+    Literal.simple(move val)
+}
+
+priv fn p_parse_unsigned_numeric_literal(mut p: Parser, src: [u8]) -> Literal fails { SparqlError } {
+    let kind: TokenKind = p.lex.tok_kind
+    let at: u64 = p.lex.tok_pos
+    let txt: str = std.text.from_utf8_slice(src[p.lex.tok_start..p.lex.tok_end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    p_advance(mut p, src)?
+    if kind == .Integer {
+        return Literal.typed(move txt, nn_xsd_integer())
+    }
+    if kind == .Decimal {
+        return Literal.typed(move txt, nn_xsd_decimal())
+    }
+    Literal.typed(move txt, nn_xsd_double())
+}
+
+priv fn p_parse_signed_numeric_literal(mut p: Parser, src: [u8]) -> Literal fails { SparqlError } {
+    let sign_byte: u8 = 0u8
+    if p.lex.tok_kind == .Plus {
+        sign_byte = 0x2Bu8
+        p_advance(mut p, src)?
+    } else if p.lex.tok_kind == .Minus {
+        sign_byte = 0x2Du8
+        p_advance(mut p, src)?
+    }
+    let kind: TokenKind = p.lex.tok_kind
+    if kind != .Integer && kind != .Decimal && kind != .Double {
+        if kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: "numeric literal" }
+        }
+        fail .UnexpectedToken { at: p.lex.tok_pos, expected: "numeric literal" }
+    }
+    let at: u64 = p.lex.tok_pos
+    let num_slice: [u8] = src[p.lex.tok_start..p.lex.tok_end]
+    let txt: str = if sign_byte == 0u8 {
+        std.text.from_utf8_slice(num_slice) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_slice.len() + 1u64)
+        out.push_byte(sign_byte)
+        out.push_bytes(num_slice)
+        out.to_str() catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at },
+        }
+    }
+    p_advance(mut p, src)?
+    if kind == .Integer {
+        return Literal.typed(move txt, nn_xsd_integer())
+    }
+    if kind == .Decimal {
+        return Literal.typed(move txt, nn_xsd_decimal())
+    }
+    Literal.typed(move txt, nn_xsd_double())
+}
+
+priv fn p_parse_u64_integer(mut p: Parser, src: [u8]) -> u64 fails { SparqlError } {
+    if p.lex.tok_kind != .Integer {
+        if p.lex.tok_kind == .Eof {
+            fail .UnexpectedEof { at: p.lex.tok_pos, expected: "non-negative integer" }
+        }
+        fail .InvalidInteger { at: p.lex.tok_pos }
+    }
+    let at: u64 = p.lex.tok_pos
+    let s: str = std.text.from_utf8_slice(src[p.lex.tok_start..p.lex.tok_end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    let val: u64 = std.num.parse_u64(s) catch {
+        _ => fail .InvalidInteger { at },
+    }
+    p_advance(mut p, src)?
+    val
+}
+
+// --- Algebra construction helpers matching `spargebra 0.4.9` ---
+
+priv fn new_join(move left: GraphPattern, move right: GraphPattern) -> GraphPattern {
+    if left is .Bgp { patterns } && patterns.is_empty() {
+        return right
+    }
+    if right is .Bgp { patterns } && patterns.is_empty() {
+        return left
+    }
+    match move left {
+        .Bgp { patterns: lp } => match move right {
+            .Bgp { patterns: rp } => {
+                let merged: Vec<TriplePattern> = lp
+                for tp in move rp {
+                    merged.push(move tp)
+                }
+                .Bgp { patterns: merged }
+            },
+            r => .Join { left: Box.new(.Bgp { patterns: lp }), right: Box.new(move r) },
+        },
+        l => .Join { left: Box.new(move l), right: Box.new(move right) },
+    }
+}
+
+priv fn add_path_pattern(
+    mut p: Parser,
+    move subject: TermPattern,
+    move verb: VerbOrPath,
+    move object: TermPattern,
+    mut out: Vec<TripleOrPath>,
+) {
+    match verb {
+        .Variable(v) => {
+            out.push(.Triple(TriplePattern.new(move subject, .Variable(v), move object)))
+        },
+        .Path(path) => {
+            add_ppe_pattern(mut p, move subject, move path, move object, mut out)
+        },
+    }
+}
+
+priv fn add_ppe_pattern(
+    mut p: Parser,
+    move subject: TermPattern,
+    move path: PropertyPathExpression,
+    move object: TermPattern,
+    mut out: Vec<TripleOrPath>,
+) {
+    match path {
+        .NamedNode(iri) => {
+            out.push(.Triple(TriplePattern.new(move subject, .NamedNode(iri), move object)))
+        },
+        .Reverse(inner) => {
+            let inner_val: PropertyPathExpression = inner.view().to_owned()
+            add_ppe_pattern(mut p, move object, move inner_val, move subject, mut out)
+        },
+        .Sequence { left, right } => {
+            let mid: BlankNode = p_fresh_bnode(mut p)
+            let a_val: PropertyPathExpression = left.view().to_owned()
+            let b_val: PropertyPathExpression = right.view().to_owned()
+            add_ppe_pattern(mut p, move subject, move a_val, .BlankNode(mid.clone()), mut out)
+            add_ppe_pattern(mut p, .BlankNode(mid), move b_val, move object, mut out)
+        },
+        other => {
+            out.push(.Path { subject, path: other, object })
+        },
+    }
+}
+
+priv fn build_bgp(move items: Vec<TripleOrPath>) -> GraphPattern {
+    let bgp: Vec<TriplePattern> = Vec.with_capacity(items.len())
+    let acc: Option<GraphPattern> = .None
+    for item in move items {
+        match item {
+            .Triple(tp) => bgp.push(move tp),
+            .Path { subject, path, object } => {
+                if !bgp.is_empty() {
+                    let flushed: Vec<TriplePattern> = std.mem.take(mut bgp)
+                    let node: GraphPattern = .Bgp { patterns: flushed }
+                    acc = match move acc {
+                        .Some(prev) => .Some(new_join(move prev, move node)),
+                        .None => .Some(move node),
+                    }
+                }
+                let pnode: GraphPattern = .Path { subject, path, object }
+                acc = match move acc {
+                    .Some(prev) => .Some(new_join(move prev, move pnode)),
+                    .None => .Some(move pnode),
+                }
+            },
+        }
+    }
+    if !bgp.is_empty() {
+        let node: GraphPattern = .Bgp { patterns: bgp }
+        acc = match move acc {
+            .Some(prev) => .Some(new_join(move prev, move node)),
+            .None => .Some(move node),
+        }
+    }
+    match move acc {
+        .Some(g) => g,
+        .None => GraphPattern.empty(),
+    }
+}
+
+priv fn expr_vars_are_bound(expr: Expression, bound_vars: Vec<Variable>) -> bool {
+    match expr {
+        .NamedNode(_) => true,
+        .Literal(_) => true,
+        .Bound(_) => true,
+        .Coalesce(_) => true,
+        .Exists(_) => true,
+        .Variable(v) => {
+            for b in bound_vars {
+                if b.name == v.name {
+                    return true
+                }
+            }
+            false
+        },
+        .UnaryPlus(e) => expr_vars_are_bound(e.view(), bound_vars),
+        .UnaryMinus(e) => expr_vars_are_bound(e.view(), bound_vars),
+        .Not(e) => expr_vars_are_bound(e.view(), bound_vars),
+        .Or { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .And { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Equal { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .SameTerm { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Greater { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .GreaterOrEqual { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Less { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .LessOrEqual { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Add { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Subtract { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Multiply { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .Divide { left, right } => expr_vars_are_bound(left.view(), bound_vars) && expr_vars_are_bound(right.view(), bound_vars),
+        .In { expr: inner, list } => {
+            if !expr_vars_are_bound(inner.view(), bound_vars) {
+                return false
+            }
+            for item in list {
+                if !expr_vars_are_bound(item, bound_vars) {
+                    return false
+                }
+            }
+            true
+        },
+        .If { cond, then_expr, else_expr } => {
+            expr_vars_are_bound(cond.view(), bound_vars)
+                && expr_vars_are_bound(then_expr.view(), bound_vars)
+                && expr_vars_are_bound(else_expr.view(), bound_vars)
+        },
+        .FunctionCall { args, .. } => {
+            for a in args {
+                if !expr_vars_are_bound(a, bound_vars) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
