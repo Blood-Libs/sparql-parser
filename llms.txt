@@ -29,3 +29,6 @@
 - `parser_state.blood` (733 LOC, 0 pub fn, 0 pub types)
 - `term.blood` (257 LOC, 0 pub fn, 19 pub types)
 - `vocab.blood` (56 LOC, 0 pub fn, 10 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
