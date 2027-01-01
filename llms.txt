@@ -1,0 +1,31 @@
+# sparql-parser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) W3C SPARQL 1.1 Query & Update parser, algebra AST (BGP, Property Paths, Aggregates, Subqueries, Graph/Service), and canonical formatter
+
+- Version: v0.1.0
+- Package name: sparql_parser
+- Install: `blood pkg add github:Blood-Libs/sparql-parser@v0.1.0 --name sparql_parser`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/sparql-parser
+- Docs: https://blood-libs.github.io/sparql-parser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.686 ms vs Rust 2.551 ms (3.72x Rust/Blood)
+- WASM32: Blood 1.478 ms (Rust N/A freestanding)
+- Native ELF: Blood 409.8 KiB vs Rust 684.7 KiB (-40%)
+- Peak RSS: Blood 2168 KiB vs Rust 2432 KiB (-11%)
+
+## Modules (10 source files, 8329 LOC, 21 pub fn)
+- `algebra.blood` (545 LOC, 4 pub fn, 11 pub types)
+- `error.blood` (77 LOC, 0 pub fn, 3 pub types)
+- `format.blood` (1818 LOC, 0 pub fn, 0 pub types)
+- `iri.blood` (698 LOC, 11 pub fn, 2 pub types)
+- `lexer.blood` (1295 LOC, 2 pub fn, 4 pub types)
+- `parser.blood` (1777 LOC, 4 pub fn, 1 pub types)
+- `parser_expr.blood` (614 LOC, 0 pub fn, 0 pub types)
+- `parser_state.blood` (733 LOC, 0 pub fn, 0 pub types)
+- `term.blood` (257 LOC, 0 pub fn, 19 pub types)
+- `vocab.blood` (56 LOC, 0 pub fn, 10 pub types)
