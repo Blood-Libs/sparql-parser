@@ -1,8 +1,18 @@
 # `sparql_parser` — W3C SPARQL 1.1 Query & Update Parser, Algebra & Formatter in Pure Blood
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/sparql-parser@v0.1.0 --name sparql_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/sparql-parser@v0.1.0 --name sparql_parser`
+> **Docs & Benchmarks:** [blood-libs.github.io/sparql-parser/](https://blood-libs.github.io/sparql-parser/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.686 ms | 2.551 ms | **Blood 3.72× faster** |
+| WASM32 `Oz` gz | 64.4 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 409.8 KiB / 2168 KiB | 684.7 KiB / 2432 KiB | -40% ELF |
+| LLVM Tests | 26/26 passed (1.99s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 [![CI](https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml/badge.svg)](https://github.com/Blood-Libs/sparql-parser/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
